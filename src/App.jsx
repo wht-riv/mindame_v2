@@ -75,7 +75,7 @@ const REACTIONS = [
   { id: 'dekisou', label: 'できそう', icon: '👣' }
 ];
 
-const LIMITS = { intention: 80, excuse: 60, step: 80, alternative: 500 };
+const LIMITS = { intention: 80, excuse: 60, step: 80, memo: 200 };
 const SK = 'mindameParticipantCodeV53';
 const clean = v => v.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 20);
 const uniq = xs => xs.filter((x, i, a) => x && a.indexOf(x) === i);
@@ -119,43 +119,110 @@ function isReviewLocked(record, demoMode) {
 }
 // ---- 結果定義・旧データ互換・集計 ----
 /**
- * type ActionResult =
- *   | "planned_method"
- *   | "not_started"
- *   | "alternative_method";
- * @typedef {"planned_method" | "not_started" | "alternative_method"} ActionResult
+ * @typedef {"acted" | "not_acted"} ActionStatus
+ * @typedef {"planned_step" | "other_method"} StartMethod
  */
-const ACTION_RESULTS = [
-  { value: 'planned_method', label: '最初に決めた方法で、取りかかることができた' },
-  { value: 'not_started', label: '取りかかることができなかった' },
-  { value: 'alternative_method', label: 'ほかの方法で、取りかかることができた' }
+const ACTION_STATUS_OPTIONS = [
+  { value: 'acted', label: '取り組めた' },
+  { value: 'not_acted', label: '取り組めなかった' }
 ];
-const VALID_ACTION_RESULTS = ACTION_RESULTS.map(x => x.value);
+const VALID_ACTION_STATUSES = ['acted', 'not_acted'];
 
-const ACTION_RESULT_SHORT_LABELS = {
-  planned_method: '最初に決めた方法で取りかかれた',
-  not_started: '取りかかれなかった',
-  alternative_method: 'ほかの方法で取りかかれた'
-};
+const START_METHOD_OPTIONS = [
+  { value: 'planned_step', label: '決めた一歩から始めた' },
+  { value: 'other_method', label: '別の方法から始めた' }
+];
+const VALID_START_METHODS = ['planned_step', 'other_method'];
 
-// 新形式（actionResult）と旧形式（outcomeStatus: done/acted/partial/changed/not_started/not_done）の両方を安全に正規化する
-const normalizeActionResult = rOrStatus => {
-  const raw = rOrStatus && typeof rOrStatus === 'object'
-    ? (rOrStatus.actionResult || rOrStatus.outcomeStatus)
-    : rOrStatus;
-  if (raw === 'planned_method' || raw === 'done' || raw === 'acted' || raw === 'partial') return 'planned_method';
-  if (raw === 'alternative_method' || raw === 'changed') return 'alternative_method';
-  if (raw === 'not_started' || raw === 'not_done') return 'not_started';
-  return null; // unknown / null は未回答または主要集計対象外
-};
+// 新形式（actionStatus / startMethod）および旧形式（actionResult / outcomeStatus）を読み取り時に安全に正規化する
+// 既存データは一括更新せず、読み取り時のみ解釈する
+function normalizeReview(r) {
+  if (!r || typeof r !== 'object') return { actionStatus: null, startMethod: null };
 
-// 旧コード互換エイリアス
-const normalizeOutcome = normalizeActionResult;
+  // 1. 新形式（actionStatus / startMethod）を最優先
+  if (r.actionStatus === 'acted') {
+    const sm = VALID_START_METHODS.includes(r.startMethod) ? r.startMethod : null;
+    return { actionStatus: 'acted', startMethod: sm };
+  }
+  if (r.actionStatus === 'not_acted') {
+    return { actionStatus: 'not_acted', startMethod: null };
+  }
 
-const getActionResultLabel = rOrStatus => {
-  const res = normalizeActionResult(rOrStatus);
-  return res ? ACTION_RESULT_SHORT_LABELS[res] : '振り返りなし';
-};
+  // 2. 前バージョン形式（actionResult）互換
+  if (r.actionResult === 'planned_method') return { actionStatus: 'acted', startMethod: 'planned_step' };
+  if (r.actionResult === 'alternative_method') return { actionStatus: 'acted', startMethod: 'other_method' };
+  if (r.actionResult === 'not_started') return { actionStatus: 'not_acted', startMethod: null };
+
+  // 3. 旧形式（outcomeStatus）互換
+  const o = r.outcomeStatus;
+  if (o === 'acted' || o === 'done' || o === 'planned_method') {
+    return { actionStatus: 'acted', startMethod: 'planned_step' };
+  }
+  if (o === 'changed' || o === 'alternative_method') {
+    return { actionStatus: 'acted', startMethod: 'other_method' };
+  }
+  if (o === 'partial') {
+    return { actionStatus: 'acted', startMethod: null };
+  }
+  if (o === 'not_done' || o === 'not_started') {
+    return { actionStatus: 'not_acted', startMethod: null };
+  }
+  // unknown や未振り返り
+  return { actionStatus: null, startMethod: null };
+}
+
+function getReviewLabel(r) {
+  const { actionStatus, startMethod } = normalizeReview(r);
+  if (actionStatus === 'acted') {
+    if (startMethod === 'planned_step') return '取り組めた（決めた一歩から）';
+    if (startMethod === 'other_method') return '取り組めた（別の方法から）';
+    return '取り組めた';
+  }
+  if (actionStatus === 'not_acted') return '取り組めなかった';
+  return '振り返りなし';
+}
+
+function getReviewBadgeClass(r) {
+  const { actionStatus, startMethod } = normalizeReview(r);
+  if (actionStatus === 'not_acted') return 'not_started';
+  if (actionStatus === 'acted' && startMethod === 'other_method') return 'alternative_method';
+  return '';
+}
+
+// 集計処理：
+// ・主要な着手率 = acted件数 ÷ (acted + not_acted)
+// ・actedの開始方法を3分類（planned_step / other_method / unknown(開始方法不明の旧データ)）で集計
+function summarizeReviews(records) {
+  let acted = 0;
+  let notActed = 0;
+  let plannedStep = 0;
+  let otherMethod = 0;
+  let unknownMethod = 0;
+  (records || []).forEach(r => {
+    const { actionStatus, startMethod } = normalizeReview(r);
+    if (actionStatus === 'acted') {
+      acted++;
+      if (startMethod === 'planned_step') plannedStep++;
+      else if (startMethod === 'other_method') otherMethod++;
+      else unknownMethod++;
+    } else if (actionStatus === 'not_acted') {
+      notActed++;
+    }
+  });
+  const total = acted + notActed;
+  const actionRate = total > 0 ? acted / total : null;
+  return {
+    acted,
+    notActed,
+    total,
+    actionRate,
+    startMethods: {
+      planned_step: plannedStep,
+      other_method: otherMethod,
+      unknown: unknownMethod
+    }
+  };
+}
 const intentionOf = r => (r && (r.dailyIntentionText || r.goalText)) || '登録された行動';
 const normalizeReactionType = t => (t === 'seed' ? 'dekisou' : t);
 
@@ -299,8 +366,8 @@ export default function App() {
     }
   }
 
-  const pending = records.find(r => !normalizeActionResult(r)) || null;
-  const latestReviewed = records.find(r => !!normalizeActionResult(r)) || null;
+  const pending = records.find(r => !normalizeReview(r).actionStatus) || null;
+  const latestReviewed = records.find(r => !!normalizeReview(r).actionStatus) || null;
   const todayRecord = records.find(r => r.recordDate === today()) || null;
   const current = demoMode ? pending : todayRecord;
   const pendingLocked = isReviewLocked(pending, demoMode);
@@ -347,6 +414,9 @@ export default function App() {
         excuseSource,
         firstStepText: step,
         stepSource,
+        actionStatus: null,
+        startMethod: null,
+        reviewMemo: null,
         outcomeStatus: null,
         predictionMatched: null,
         actualExcuse: null,
@@ -421,7 +491,7 @@ export default function App() {
   async function openReview(targetRecord = null) {
     const target = targetRecord && targetRecord.id ? targetRecord : pending;
     if (!target || !uid || (target.ownerUid && target.ownerUid !== uid)) return;
-    const isUnreviewed = !normalizeActionResult(target);
+    const isUnreviewed = !normalizeReview(target).actionStatus;
     if (isUnreviewed && isReviewLocked(target, demoMode)) return;
     setReviewTarget(target);
     setFlow('review');
@@ -452,33 +522,44 @@ export default function App() {
       msg('記録を更新する権限がありません。');
       return false;
     }
-    const actionResult = v.actionResult || v.outcomeStatus;
-    if (!VALID_ACTION_RESULTS.includes(actionResult)) return false;
-    const altText = actionResult === 'alternative_method' ? (v.alternativeActionText || '').trim() : '';
-    if (actionResult === 'alternative_method' && (!altText || altText.length > LIMITS.alternative)) return false;
-    if (actionResult === 'not_started') {
+    const actionStatus = v.actionStatus;
+    if (!VALID_ACTION_STATUSES.includes(actionStatus)) return false;
+    if (actionStatus === 'acted' && !VALID_START_METHODS.includes(v.startMethod)) return false;
+    if (actionStatus === 'not_acted') {
       if (!['yes', 'no', 'unknown'].includes(v.predictionMatched)) return false;
       if (v.predictionMatched === 'no' && !(v.actualExcuse || '').trim()) return false;
     }
+    const memoRaw = (v.reviewMemo || '').trim();
+    if (memoRaw.length > LIMITS.memo) return false;
+
     savingRef.current = true;
     setSaving(true);
     try {
       const saved = cleanList([...listOf(profile.preferredExcuses), ...listOf(profile.customExcuses)]);
-      const actual = actionResult === 'not_started' && v.predictionMatched === 'no' ? (v.actualExcuse || '').trim() : null;
-      const actualExcuseSource = actual ? (saved.includes(actual) ? 'saved' : EXCUSES.includes(actual) ? 'preset' : 'custom') : null;
+      const reviewMemo = memoRaw ? memoRaw : null;
+      const startMethod = actionStatus === 'acted' ? v.startMethod : null;
+      const predictionMatched = actionStatus === 'not_acted' ? (v.predictionMatched || null) : null;
+      const actual = actionStatus === 'not_acted' && predictionMatched === 'no' ? (v.actualExcuse || '').trim() : null;
+      const actualExcuseSource = actual
+        ? (saved.includes(actual) ? 'saved' : EXCUSES.includes(actual) ? 'preset' : 'custom')
+        : null;
+
       const data = {
         ownerUid: uid,
-        actionResult,
-        outcomeStatus: actionResult,
-        alternativeActionText: actionResult === 'alternative_method' ? altText : deleteField(),
-        predictionMatched: actionResult === 'not_started' ? (v.predictionMatched || null) : deleteField(),
-        actualExcuse: actionResult === 'not_started' && actual ? actual : deleteField(),
-        actualExcuseSource: actionResult === 'not_started' && actual ? actualExcuseSource : deleteField(),
+        actionStatus,
+        startMethod,
+        reviewMemo,
+        predictionMatched,
+        actualExcuse: actual || null,
+        actualExcuseSource,
+        actionResult: deleteField(),
+        alternativeActionText: deleteField(),
         reviewCompletedAt: serverTimestamp(),
         reviewedAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
+        updatedAt: serverTimestamp(),
+        appVersion: APP_VERSION
       };
-      if (actionResult !== 'not_started') data.selfBlameAfterNotStarted = deleteField();
+      if (actionStatus !== 'not_acted') data.selfBlameAfterNotStarted = deleteField();
       if (!reviewStartSaved.current && reviewOpenedAt.current) data.reviewStartedAt = Timestamp.fromDate(reviewOpenedAt.current);
 
       await updateDoc(doc(db, 'participantsV4', uid, 'records', target.id), data);
@@ -488,32 +569,23 @@ export default function App() {
         const next = {
           ...r,
           ownerUid: uid,
-          actionResult,
-          outcomeStatus: actionResult,
+          actionStatus,
+          startMethod,
+          reviewMemo,
+          predictionMatched,
+          actualExcuse: actual || null,
+          actualExcuseSource,
           reviewedAt: Timestamp.now(),
-          updatedAt: Timestamp.now()
+          updatedAt: Timestamp.now(),
+          appVersion: APP_VERSION
         };
-        if (actionResult === 'alternative_method') next.alternativeActionText = altText;
-        else delete next.alternativeActionText;
-        if (actionResult === 'not_started') {
-          next.predictionMatched = v.predictionMatched || null;
-          if (actual) {
-            next.actualExcuse = actual;
-            next.actualExcuseSource = actualExcuseSource;
-          } else {
-            delete next.actualExcuse;
-            delete next.actualExcuseSource;
-          }
-        } else {
-          delete next.predictionMatched;
-          delete next.actualExcuse;
-          delete next.actualExcuseSource;
-          delete next.selfBlameAfterNotStarted;
-        }
+        delete next.actionResult;
+        delete next.alternativeActionText;
+        if (actionStatus !== 'not_acted') delete next.selfBlameAfterNotStarted;
         return next;
       }));
 
-      if (actionResult === 'not_started' && v.addActualToLibrary && actual) {
+      if (actionStatus === 'not_acted' && v.addActualToLibrary && actual) {
         try {
           const xs = cleanList([actual, ...listOf(profile.customExcuses)]).slice(0, 20);
           await updateDoc(doc(db, 'participantsV4', uid), { customExcuses: xs, updatedAt: serverTimestamp() });
@@ -794,7 +866,12 @@ function TripleCard({ intention, excuse, step }) {
 }
 
 function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, review, plan }) {
-  const latestRes = latestReviewed ? normalizeActionResult(latestReviewed) : null;
+  const latestRev = latestReviewed ? normalizeReview(latestReviewed) : null;
+  const latestMemo = latestReviewed
+    ? (typeof latestReviewed.reviewMemo === 'string' && latestReviewed.reviewMemo.trim()
+      ? latestReviewed.reviewMemo.trim()
+      : (latestRev && latestRev.actionStatus === 'acted' && latestRev.startMethod === 'other_method' && latestReviewed.alternativeActionText) || '')
+    : '';
   return (
     <div className="stack">
       <div>
@@ -806,7 +883,7 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
         {pending ? (
           <>
             <p className="pair"><span>今日したいこと</span><b>{intentionOf(pending)}</b></p>
-            <p className="pair"><span>最初に決めた方法</span><b>{pending.firstStepText}</b></p>
+            <p className="pair"><span>最初に決めた一歩</span><b>{pending.firstStepText}</b></p>
             {pendingLocked
               ? <p className="muted">振り返りは翌朝4:00からできます。</p>
               : <button className="primary" onClick={() => review()}>振り返る</button>}
@@ -815,11 +892,11 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
           <>
             <div className="post-head">
               <strong>前回の振り返り</strong>
-              <span className={`result-badge ${latestRes || ''}`}>{getActionResultLabel(latestReviewed)}</span>
+              <span className={`result-badge ${getReviewBadgeClass(latestReviewed)}`}>{getReviewLabel(latestReviewed)}</span>
             </div>
             <p className="pair"><span>今日したいこと</span><b>{intentionOf(latestReviewed)}</b></p>
-            {latestRes === 'alternative_method' && latestReviewed.alternativeActionText && (
-              <p className="pair"><span>ほかの方法</span><b>{latestReviewed.alternativeActionText}</b></p>
+            {latestMemo && (
+              <p className="pair"><span>メモ</span><b>{latestMemo}</b></p>
             )}
             <button type="button" className="secondary" onClick={() => review(latestReviewed)}>振り返りを編集する</button>
           </>
@@ -986,20 +1063,27 @@ function PublicExcuse({ draft, publish }) {
 }
 
 function Review({ item, profile, save, saving, back }) {
-  const initialResult = normalizeActionResult(item) || '';
-  const [actionResult, setActionResult] = useState(initialResult);
-  const [alternativeText, setAlternativeText] = useState(
-    initialResult === 'alternative_method' ? (item.alternativeActionText || '') : ''
+  const initial = normalizeReview(item);
+  const [actionStatus, setActionStatus] = useState(initial.actionStatus || '');
+  const [startMethod, setStartMethod] = useState(
+    initial.actionStatus === 'acted' ? (initial.startMethod || '') : ''
   );
   const [match, setMatch] = useState(
-    initialResult === 'not_started' ? (item.predictionMatched || '') : ''
+    initial.actionStatus === 'not_acted' ? (item.predictionMatched || '') : ''
   );
   const [actual, setActual] = useState(
-    initialResult === 'not_started' && item.predictionMatched === 'no' ? (item.actualExcuse || '') : ''
+    initial.actionStatus === 'not_acted' && item.predictionMatched === 'no' ? (item.actualExcuse || '') : ''
+  );
+  const [reviewMemo, setReviewMemo] = useState(
+    typeof item.reviewMemo === 'string'
+      ? item.reviewMemo
+      : (initial.actionStatus === 'acted' && initial.startMethod === 'other_method' && typeof item.alternativeActionText === 'string'
+        ? item.alternativeActionText
+        : '')
   );
   const [addActual, setAddActual] = useState(true);
   const [error, setError] = useState('');
-  const altRef = useRef(null);
+  const memoRef = useRef(null);
   const actualRef = useRef(null);
 
   const actualOptions = useMemo(
@@ -1007,11 +1091,11 @@ function Review({ item, profile, save, saving, back }) {
     [profile]
   );
 
-  const choose = v => {
-    setActionResult(v);
+  const chooseStatus = v => {
+    setActionStatus(v);
     setError('');
-    if (v !== 'alternative_method') setAlternativeText('');
-    if (v !== 'not_started') {
+    if (v !== 'acted') setStartMethod('');
+    if (v !== 'not_acted') {
       setMatch('');
       setActual('');
     }
@@ -1020,24 +1104,15 @@ function Review({ item, profile, save, saving, back }) {
   const handleSubmit = async e => {
     e.preventDefault();
     if (saving) return;
-    if (!VALID_ACTION_RESULTS.includes(actionResult)) {
-      setError('actionResult');
+    if (!VALID_ACTION_STATUSES.includes(actionStatus)) {
+      setError('actionStatus');
       return;
     }
-    if (actionResult === 'alternative_method') {
-      const trimmedAlt = alternativeText.trim();
-      if (!trimmedAlt) {
-        setError('alternative');
-        if (altRef.current) altRef.current.focus();
-        return;
-      }
-      if (trimmedAlt.length > LIMITS.alternative) {
-        setError('alternativeLength');
-        if (altRef.current) altRef.current.focus();
-        return;
-      }
+    if (actionStatus === 'acted' && !VALID_START_METHODS.includes(startMethod)) {
+      setError('startMethod');
+      return;
     }
-    if (actionResult === 'not_started') {
+    if (actionStatus === 'not_acted') {
       if (!match) {
         setError('match');
         return;
@@ -1048,18 +1123,22 @@ function Review({ item, profile, save, saving, back }) {
         return;
       }
     }
+    const memoTrimmed = reviewMemo.trim();
+    if (memoTrimmed.length > LIMITS.memo) {
+      setError('memoLength');
+      if (memoRef.current) memoRef.current.focus();
+      return;
+    }
     setError('');
     try {
       const payload = {
-        actionResult,
-        outcomeStatus: actionResult,
-        predictionMatched: actionResult === 'not_started' ? match : null,
-        actualExcuse: actionResult === 'not_started' && match === 'no' ? actual.trim() : null,
-        addActualToLibrary: actionResult === 'not_started' && match === 'no' && addActual
+        actionStatus,
+        startMethod: actionStatus === 'acted' ? startMethod : null,
+        reviewMemo: memoTrimmed || null,
+        predictionMatched: actionStatus === 'not_acted' ? match : null,
+        actualExcuse: actionStatus === 'not_acted' && match === 'no' ? actual.trim() : null,
+        addActualToLibrary: actionStatus === 'not_acted' && match === 'no' && addActual
       };
-      if (actionResult === 'alternative_method') {
-        payload.alternativeActionText = alternativeText.trim();
-      }
       const ok = await save(payload);
       if (ok === false) setError('saveFailed');
     } catch (err) {
@@ -1073,62 +1152,64 @@ function Review({ item, profile, save, saving, back }) {
       <button type="button" className="back" onClick={back}>← ホームへ</button>
       <h1>振り返り</h1>
       <Card>
-        <p className="pair"><span>今日したいこと</span><b>{intentionOf(item)}</b></p>
-        <p className="pair"><span>できなさそうな理由</span><b>{item.predictedExcuse}</b></p>
-        <p className="pair"><span>最初に決めた方法</span><b>{item.firstStepText}</b></p>
+        <p className="pair"><span>少し整えたいこと</span><b>{intentionOf(item)}</b></p>
+        <p className="pair"><span>予測した理由</span><b>{item.predictedExcuse}</b></p>
+        <p className="pair"><span>最初に決めた一歩</span><b>{item.firstStepText}</b></p>
       </Card>
       <Card>
-        <h2 id="review-result-heading">今日したいと思っていたことについて、その後どうなりましたか？</h2>
-        <div className="choices" role="radiogroup" aria-labelledby="review-result-heading">
-          {ACTION_RESULTS.map(opt => {
-            const selected = actionResult === opt.value;
+        <h2 id="review-status-heading">前回『少し整えたい』と思ったことに対して、何か取り組めましたか？</h2>
+        <div className="choices" role="radiogroup" aria-labelledby="review-status-heading">
+          {ACTION_STATUS_OPTIONS.map(opt => {
+            const selected = actionStatus === opt.value;
             return (
               <label key={opt.value} className={selected ? 'choice radio-label on' : 'choice radio-label'}>
                 <input
                   type="radio"
-                  name="actionResult"
+                  name="actionStatus"
                   value={opt.value}
                   checked={selected}
-                  onChange={() => choose(opt.value)}
+                  onChange={() => chooseStatus(opt.value)}
                 />
                 <span>{opt.label}</span>
               </label>
             );
           })}
         </div>
-        {error === 'actionResult' && (
+        {error === 'actionStatus' && (
           <p className="field-error" role="alert">当てはまるものを1つ選んでください。</p>
         )}
       </Card>
-      {actionResult === 'alternative_method' && (
+      {actionStatus === 'acted' && (
         <Card>
-          <h2><label htmlFor="alternative-action-input">どのような方法で取りかかることができましたか？</label></h2>
-          <p id="alternative-action-hint" className="muted">最初に考えていた方法との違いが分かるように、実際にできたことを書いてください。</p>
-          <input
-            id="alternative-action-input"
-            ref={altRef}
-            value={alternativeText}
-            onChange={e => {
-              setAlternativeText(e.target.value);
-              if (error === 'alternative' || error === 'alternativeLength' || error === 'saveFailed') setError('');
-            }}
-            placeholder="例：全部片付ける代わりに、机の上のものだけ箱に入れた"
-            aria-required="true"
-            aria-invalid={error === 'alternative' || error === 'alternativeLength' || alternativeText.trim().length > LIMITS.alternative}
-            aria-describedby={error === 'alternative' || error === 'alternativeLength' ? 'alternative-action-hint alternative-action-error' : 'alternative-action-hint'}
-          />
-          <small className="char-count" aria-live="polite">{alternativeText.trim().length} / {LIMITS.alternative}文字</small>
-          {error === 'alternative' && (
-            <p id="alternative-action-error" className="field-error" role="alert">実際にできた方法を入力してください。</p>
-          )}
-          {error === 'alternativeLength' && (
-            <p id="alternative-action-error" className="field-error" role="alert">{LIMITS.alternative}文字以内で入力してください。</p>
+          <h2 id="review-start-heading">取り掛かるとき、最初に決めた一歩から始めましたか？</h2>
+          <div className="choices" role="radiogroup" aria-labelledby="review-start-heading">
+            {START_METHOD_OPTIONS.map(opt => {
+              const selected = startMethod === opt.value;
+              return (
+                <label key={opt.value} className={selected ? 'choice radio-label on' : 'choice radio-label'}>
+                  <input
+                    type="radio"
+                    name="startMethod"
+                    value={opt.value}
+                    checked={selected}
+                    onChange={() => {
+                      setStartMethod(opt.value);
+                      if (error === 'startMethod' || error === 'saveFailed') setError('');
+                    }}
+                  />
+                  <span>{opt.label}</span>
+                </label>
+              );
+            })}
+          </div>
+          {error === 'startMethod' && (
+            <p className="field-error" role="alert">どちらか1つ選んでください。</p>
           )}
         </Card>
       )}
-      {actionResult === 'not_started' && (
+      {actionStatus === 'not_acted' && (
         <Card>
-          <h2 id="review-match-heading">予測した理由は、実際にも当てはまりましたか？</h2>
+          <h2 id="review-match-heading">事前に予測した理由は、実際にも当てはまりましたか？</h2>
           <p className="muted">予測した理由：{item.predictedExcuse}</p>
           <div className="choices" role="radiogroup" aria-labelledby="review-match-heading">
             {[
@@ -1146,7 +1227,7 @@ function Review({ item, profile, save, saving, back }) {
                     checked={selected}
                     onChange={() => {
                       setMatch(opt.value);
-                      if (error === 'match' || error === 'actual') setError('');
+                      if (error === 'match' || error === 'actual' || error === 'saveFailed') setError('');
                     }}
                   />
                   <span>{opt.label}</span>
@@ -1197,6 +1278,39 @@ function Review({ item, profile, save, saving, back }) {
           )}
         </Card>
       )}
+      {(actionStatus === 'acted' || actionStatus === 'not_acted') && (
+        <Card>
+          <h2>
+            <label htmlFor="review-memo-input">
+              {actionStatus === 'acted'
+                ? '実際にしたことを、よければ教えてください（任意）'
+                : 'その日の状況について、残しておきたいことがあれば教えてください（任意）'}
+            </label>
+          </h2>
+          <p id="review-memo-hint" className="muted">
+            本名や所属など、個人が特定できる情報は書かないでください。このメモは本人の非公開記録だけに保存され、匿名共有には表示されません。
+          </p>
+          <textarea
+            id="review-memo-input"
+            ref={memoRef}
+            rows={3}
+            value={reviewMemo}
+            onChange={e => {
+              setReviewMemo(e.target.value);
+              if (error === 'memoLength' || error === 'saveFailed') setError('');
+            }}
+            placeholder={actionStatus === 'acted'
+              ? '例：最初にコップを洗い、その後に皿も2枚洗った'
+              : '例：帰宅が遅くなり、そのまま休んだ'}
+            aria-invalid={error === 'memoLength' || reviewMemo.trim().length > LIMITS.memo}
+            aria-describedby={error === 'memoLength' ? 'review-memo-hint review-memo-error' : 'review-memo-hint'}
+          />
+          <small className="char-count" aria-live="polite">{reviewMemo.trim().length} / {LIMITS.memo}文字</small>
+          {error === 'memoLength' && (
+            <p id="review-memo-error" className="field-error" role="alert">{LIMITS.memo}文字以内で入力してください。</p>
+          )}
+        </Card>
+      )}
       {error === 'saveFailed' && (
         <p className="field-error" role="alert">保存できませんでした。入力内容は残っていますので、通信状況を確認してもう一度お試しください。</p>
       )}
@@ -1210,7 +1324,7 @@ function MyRecords({ records, profile, editReview }) {
   const titleMap = {
     history: '振り返り履歴',
     reasons: '未着手の理由',
-    steps: 'できた方法'
+    steps: '取り組めた記録'
   };
   return (
     <div className="stack">
@@ -1221,7 +1335,7 @@ function MyRecords({ records, profile, editReview }) {
       <div className="record-switch three">
         <button type="button" className={view === 'history' ? 'on' : ''} onClick={() => setView('history')}>履歴</button>
         <button type="button" className={view === 'reasons' ? 'on' : ''} onClick={() => setView('reasons')}>理由</button>
-        <button type="button" className={view === 'steps' ? 'on' : ''} onClick={() => setView('steps')}>できた方法</button>
+        <button type="button" className={view === 'steps' ? 'on' : ''} onClick={() => setView('steps')}>集計</button>
       </div>
       {view === 'history' && <RecordHistoryList records={records} editReview={editReview} />}
       {view === 'reasons' && <ReasonList records={records} profile={profile} />}
@@ -1238,23 +1352,26 @@ function RecordHistoryList({ records, editReview }) {
     <>
       <p className="muted">これまでの作戦と振り返りの結果を確認・編集できます。</p>
       {records.map(r => {
-        const res = normalizeActionResult(r);
+        const rev = normalizeReview(r);
+        const memo = typeof r.reviewMemo === 'string' && r.reviewMemo.trim()
+          ? r.reviewMemo.trim()
+          : (rev.actionStatus === 'acted' && rev.startMethod === 'other_method' && r.alternativeActionText) || '';
         return (
           <Card key={r.id}>
             <div className="post-head">
               <strong>{r.recordDate || '記録'}</strong>
-              <span className={`result-badge ${res || ''}`}>{getActionResultLabel(r)}</span>
+              <span className={`result-badge ${getReviewBadgeClass(r)}`}>{getReviewLabel(r)}</span>
             </div>
             <p className="pair"><span>今日したいこと</span><b>{intentionOf(r)}</b></p>
             <p className="pair"><span>言い訳</span><b>{r.predictedExcuse || '—'}</b></p>
-            <p className="pair"><span>最初に決めた方法</span><b>{r.firstStepText || '—'}</b></p>
-            {res === 'alternative_method' && r.alternativeActionText && (
-              <p className="pair"><span>ほかの方法</span><b>{r.alternativeActionText}</b></p>
+            <p className="pair"><span>最初に決めた一歩</span><b>{r.firstStepText || '—'}</b></p>
+            {memo && (
+              <p className="pair"><span>メモ</span><b>{memo}</b></p>
             )}
-            {res === 'not_started' && r.predictionMatched === 'no' && r.actualExcuse && (
+            {rev.actionStatus === 'not_acted' && r.predictionMatched === 'no' && r.actualExcuse && (
               <p className="pair"><span>実際の理由</span><b>{r.actualExcuse}</b></p>
             )}
-            {res && (
+            {rev.actionStatus && (
               <button type="button" className="secondary" onClick={() => editReview(r)}>振り返りを編集</button>
             )}
           </Card>
@@ -1270,7 +1387,7 @@ function ReasonList({ records, profile }) {
     (profile.customExcuses || []).forEach(x => { if (x) map[x] = 0 });
     const add = x => { if (!x) return; map[x] = (map[x] || 0) + 1 };
     records.forEach(r => {
-      if (normalizeActionResult(r) !== 'not_started') return;
+      if (normalizeReview(r).actionStatus !== 'not_acted') return;
       if (r.predictionMatched === 'yes') add(r.predictedExcuse);
       if (r.predictionMatched === 'no') add(r.actualExcuse);
     });
@@ -1278,7 +1395,7 @@ function ReasonList({ records, profile }) {
   }, [records, profile]);
   return (
     <>
-      <p className="muted">未着手だった日に記録された理由の回数です。</p>
+      <p className="muted">取り組めなかった日に記録された理由の回数です。</p>
       {data.length === 0
         ? <Card><p className="muted">まだ登録された言い訳がありません。</p></Card>
         : data.map((x, i) => <Card key={x.name}><div className="rank"><b>{i + 1}</b><h2>{x.name}</h2><strong>{x.count}回</strong></div></Card>)
@@ -1288,6 +1405,7 @@ function ReasonList({ records, profile }) {
 }
 
 function StepList({ records }) {
+  const summary = useMemo(() => summarizeReviews(records), [records]);
   const data = useMemo(() => {
     const map = {};
     records.forEach((r, i) => {
@@ -1296,25 +1414,20 @@ function StepList({ records }) {
         name: r.firstStepText,
         setCount: 0,
         plannedCount: 0,
-        altCount: 0,
+        otherCount: 0,
+        unknownCount: 0,
         doneCount: 0,
         last: 0,
-        excuses: {},
-        altTexts: []
+        excuses: {}
       };
       x.setCount++;
       x.last = Math.max(x.last, (tsToMs(r.createdAt) || 0) / 1000 || records.length - i);
-      const res = normalizeActionResult(r);
-      if (res === 'planned_method') {
-        x.plannedCount++;
+      const rev = normalizeReview(r);
+      if (rev.actionStatus === 'acted') {
         x.doneCount++;
-        if (r.predictedExcuse) x.excuses[r.predictedExcuse] = (x.excuses[r.predictedExcuse] || 0) + 1;
-      } else if (res === 'alternative_method') {
-        x.altCount++;
-        x.doneCount++;
-        if (r.alternativeActionText && !x.altTexts.includes(r.alternativeActionText)) {
-          x.altTexts.push(r.alternativeActionText);
-        }
+        if (rev.startMethod === 'planned_step') x.plannedCount++;
+        else if (rev.startMethod === 'other_method') x.otherCount++;
+        else x.unknownCount++;
         if (r.predictedExcuse) x.excuses[r.predictedExcuse] = (x.excuses[r.predictedExcuse] || 0) + 1;
       }
       map[r.firstStepText] = x;
@@ -1323,9 +1436,23 @@ function StepList({ records }) {
       .map(x => ({ ...x, topExcuses: Object.entries(x.excuses).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ja')).slice(0, 3) }))
       .sort((a, b) => b.doneCount - a.doneCount || b.last - a.last);
   }, [records]);
+  const rateText = summary.actionRate !== null ? `${Math.round(summary.actionRate * 100)}%` : '—';
   return (
     <>
-      <p className="muted">最初に決めた方法と、ほかの方法で着手できた記録です。</p>
+      <Card>
+        <h2>全体の振り返り集計</h2>
+        <div className="step-stats">
+          <span>取り組めた <b>{summary.acted}</b></span>
+          <span>取り組めず <b>{summary.notActed}</b></span>
+          <span>着手率 <b>{rateText}</b></span>
+        </div>
+        <div className="step-stats">
+          <span>決めた一歩 <b>{summary.startMethods.planned_step}</b></span>
+          <span>別の方法 <b>{summary.startMethods.other_method}</b></span>
+          <span>旧・不明 <b>{summary.startMethods.unknown}</b></span>
+        </div>
+      </Card>
+      <p className="muted">最初に決めた一歩ごとの取り組み回数です（別の方法から始めた場合も集計に含まれます）。</p>
       {data.length === 0
         ? <Card><p className="muted">まだ記録がありません。</p></Card>
         : data.map((x, i) => (
@@ -1333,18 +1460,15 @@ function StepList({ records }) {
             <div className="rank"><b>{i + 1}</b><h2>{x.name}</h2><strong>{x.doneCount}回</strong></div>
             <div className="step-stats">
               <span>設定した <b>{x.setCount}</b></span>
-              <span>当初方法 <b>{x.plannedCount}</b></span>
-              <span>ほかの方法 <b>{x.altCount}</b></span>
+              <span>決めた一歩 <b>{x.plannedCount}</b></span>
+              <span>別の方法 <b>{x.otherCount}</b></span>
             </div>
-            {x.altTexts.length > 0 && (
-              <div className="excuse-links">
-                <small>実際にできたほかの方法</small>
-                {x.altTexts.slice(0, 5).map(t => <span key={t}>{t}</span>)}
-              </div>
+            {x.unknownCount > 0 && (
+              <p className="muted"><small>開始方法不明の旧データ：{x.unknownCount}回</small></p>
             )}
             {x.topExcuses.length > 0 && (
               <div className="excuse-links">
-                <small>着手できた日の言い訳</small>
+                <small>取り組めた日の言い訳</small>
                 {x.topExcuses.map(([name, count]) => <span key={name}>「{name}」 <b>{count}回</b></span>)}
               </div>
             )}

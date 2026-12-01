@@ -6,6 +6,24 @@ service cloud.firestore {
     function shortText(value, max) { return value is string && value.size() > 0 && value.size() <= max; }
     function optShort(data, field, max) { return !(field in data) || shortText(data[field], max); }
 
+    function validActionStatus(data) {
+      return !('actionStatus' in data)
+        || data.actionStatus == null
+        || data.actionStatus in ['acted', 'not_acted'];
+    }
+
+    function validStartMethod(data) {
+      return !('startMethod' in data)
+        || data.startMethod == null
+        || data.startMethod in ['planned_step', 'other_method'];
+    }
+
+    function validReviewMemo(data) {
+      return !('reviewMemo' in data)
+        || data.reviewMemo == null
+        || (data.reviewMemo is string && data.reviewMemo.size() <= 200);
+    }
+
     function validActionResult(data) {
       return !('actionResult' in data)
         || data.actionResult in [
@@ -42,7 +60,10 @@ service cloud.firestore {
     }
 
     function validReview(data) {
-      return validActionResult(data)
+      return validActionStatus(data)
+        && validStartMethod(data)
+        && validReviewMemo(data)
+        && validActionResult(data)
         && validAlternativeAction(data)
         && validReviewTimestamps(data);
     }
@@ -84,6 +105,9 @@ service cloud.firestore {
         && request.resource.data.isVisible == true
         && shortText(request.resource.data.excuseText, 100)
         && optShort(request.resource.data, 'dailyIntentionText', 80)
+        && !('actionStatus' in request.resource.data)
+        && !('startMethod' in request.resource.data)
+        && !('reviewMemo' in request.resource.data)
         && !('actionResult' in request.resource.data)
         && !('alternativeActionText' in request.resource.data)
         && !('selfBlameAfterNotStarted' in request.resource.data)
