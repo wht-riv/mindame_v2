@@ -1035,7 +1035,7 @@ function Plan({ profile, records, save, saving, back }) {
         id="plan-method"
         title="その言い訳があっても、何ならできそう？"
         hint="今日のうちにできて、実行したかを後から判断できる小さな動作を書いてください。"
-        note="例：ゴミを1つ捨てる／食器を1枚、流しへ運ぶ／必要な物を1つ出す ｜ 避ける例：明日やる／後でやる／今日は休む／頑張る／できるところまで進める（休息や予定変更は、翌日の振り返りで「取り組めなかった」を選び任意メモへ記録できます）"
+        note="例：ゴミを1つ捨てる／食器を1枚、流しへ運ぶ／必要な物を1つ出す"
         items={stepItems} state={step} setState={setStep}
         maxLength={LIMITS.step} placeholder="例：ゴミを1つ捨てる"
         example="入力例：ゴミを1つ捨てる／食器を1枚、流しへ運ぶ／必要な物を1つ出す"
