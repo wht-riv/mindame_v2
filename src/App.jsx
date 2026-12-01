@@ -811,7 +811,7 @@ function PreferencePickers({ intentions, setIntentions, excuses, setExcuses }) {
   return (
     <>
       <MultiPick
-        title="よく「できたらいいな」と思うこと（1〜3個）"
+        title="日常の中で「できたらいいな」とよく思うこと（1〜3個）"
         hint="毎日の質問で、ここで選んだものが候補として表示されます。自分で書いて追加することもできます。"
         presets={INTENTION_PRESETS} value={intentions} setValue={setIntentions}
         maxLength={LIMITS.intention} placeholder="自分で書く（例：机の上を片付けたい）"
