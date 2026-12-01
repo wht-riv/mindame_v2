@@ -67,6 +67,20 @@ const buildCandidates = (preferred, history) => {
   });
   return out.slice(0, MAX_CANDIDATES);
 };
+const EXCLUDED_STEP_CANDIDATES = [
+  '明日やる',
+  '明日の朝に回す',
+  '後でやる',
+  'あとでやる',
+  '今日は休む',
+  '今日は休息日'
+];
+const isExcludedStepCandidate = text => {
+  if (typeof text !== 'string') return true;
+  const t = text.trim();
+  if (!t) return true;
+  return EXCLUDED_STEP_CANDIDATES.some(ex => t === ex || t.includes(ex));
+};
 const needsPrefs = p => !p || listOf(p.preferredDailyIntentions).length === 0 || listOf(p.preferredExcuses).length === 0;
 
 const REACTIONS = [
@@ -432,11 +446,15 @@ export default function App() {
         updatedAt: serverTimestamp()
       };
       await setDoc(ref, d);
+      const prevSavedSteps = cleanList(profile.savedFirstSteps);
+      const nextSavedSteps = isExcludedStepCandidate(step)
+        ? prevSavedSteps.slice(0, 20)
+        : cleanList([step, ...prevSavedSteps]).slice(0, 20);
       const updates = {
         appVersion: APP_VERSION,
         savedDailyIntentions: cleanList([intention, ...cleanList(profile.savedDailyIntentions)]).slice(0, 20),
         customExcuses: cleanList([excuse, ...cleanList(profile.customExcuses)]).slice(0, 20),
-        savedFirstSteps: cleanList([step, ...cleanList(profile.savedFirstSteps)]).slice(0, 20)
+        savedFirstSteps: nextSavedSteps
       };
       await updateDoc(doc(db, 'participantsV4', uid), { ...updates, updatedAt: serverTimestamp() });
       setProfile(p => ({ ...p, ...updates }));
@@ -793,13 +811,13 @@ function PreferencePickers({ intentions, setIntentions, excuses, setExcuses }) {
   return (
     <>
       <MultiPick
-        title="よく整えたいと思うこと（1〜3個）"
+        title="よく「やっておきたい」と思うこと（1〜3個）"
         hint="毎日の質問で、ここで選んだものが候補として表示されます。自分で書いて追加することもできます。"
         presets={INTENTION_PRESETS} value={intentions} setValue={setIntentions}
         maxLength={LIMITS.intention} placeholder="自分で書く（例：机の上を片付けたい）"
       />
       <MultiPick
-        title="よくある「できなさそうな理由」（1〜3個）"
+        title="よくある言い訳（1〜3個）"
         hint="候補から選んでも、自分で書いてもかまいません。"
         presets={EXCUSES} value={excuses} setValue={setExcuses}
         maxLength={LIMITS.excuse} placeholder="自分で書く（例：時間がない）"
@@ -816,7 +834,7 @@ function Onboard({ submit }) {
     <div className="stack">
       <h1>最初の設定</h1>
       <Card>
-        <p>毎日、その日に少し整えたいことを1つ決めます。同じことでも別のことでもかまいません。</p>
+        <p>毎日、その日にやっておきたいことを1つ決めます。同じことでも別のことでもかまいません。</p>
       </Card>
       <Card>
         <label className="check">
@@ -842,7 +860,7 @@ function PreferenceSetup({ profile, submit }) {
     <div className="stack">
       <h1>追加の設定</h1>
       <Card>
-        <p>毎日の質問で表示する候補を選びます。毎日、その日に少し整えたいことを1つ決めます。同じことでも別のことでもかまいません。</p>
+        <p>毎日の質問で表示する候補を選びます。毎日、その日にやっておきたいことを1つ決めます。同じことでも別のことでもかまいません。</p>
       </Card>
       <PreferencePickers intentions={intentions} setIntentions={setIntentions} excuses={excuses} setExcuses={setExcuses} />
       <button
@@ -857,10 +875,10 @@ function PreferenceSetup({ profile, submit }) {
 function TripleCard({ intention, excuse, step }) {
   return (
     <>
-      <p className="pair"><span>今日したいこと</span><b>{intention}</b></p>
-      <p className="pair"><span>できなさそうな理由</span><b>{excuse}</b></p>
-      <p className="pair"><span>最初に決めた方法</span><b>{step}</b></p>
-      <p className="plan-sentence">「{excuse}」時でも、<br /><strong>{step}</strong>ならできそうかも</p>
+      <p className="pair"><span>今日、やっておきたいこと</span><b>{intention}</b></p>
+      <p className="pair"><span>予測した言い訳</span><b>{excuse}</b></p>
+      <p className="pair"><span>最初に決めた一歩</span><b>{step}</b></p>
+      <p className="plan-sentence">「{excuse}」という言い訳があっても、<br /><strong>{step}</strong>ならできるかも。</p>
     </>
   );
 }
@@ -882,7 +900,7 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
         <h2>振り返り</h2>
         {pending ? (
           <>
-            <p className="pair"><span>今日したいこと</span><b>{intentionOf(pending)}</b></p>
+            <p className="pair"><span>今日、やっておきたいこと</span><b>{intentionOf(pending)}</b></p>
             <p className="pair"><span>最初に決めた一歩</span><b>{pending.firstStepText}</b></p>
             {pendingLocked
               ? <p className="muted">振り返りは翌朝4:00からできます。</p>
@@ -894,7 +912,7 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
               <strong>前回の振り返り</strong>
               <span className={`result-badge ${getReviewBadgeClass(latestReviewed)}`}>{getReviewLabel(latestReviewed)}</span>
             </div>
-            <p className="pair"><span>今日したいこと</span><b>{intentionOf(latestReviewed)}</b></p>
+            <p className="pair"><span>今日、やっておきたいこと</span><b>{intentionOf(latestReviewed)}</b></p>
             {latestMemo && (
               <p className="pair"><span>メモ</span><b>{latestMemo}</b></p>
             )}
@@ -912,7 +930,7 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
             <span className="done">記録済み</span>
           </>
         ) : (
-          <p>今日したいと思っていることと、できなさそうな理由（言い訳）を出し、今日はどうするかを考えます。</p>
+          <p>今日、やっておきたいことと、出てきそうな言い訳を出し、その言い訳があってもできそうな一歩を考えます。</p>
         )}
         <button className="primary" disabled={planBlocked} onClick={plan}>{planBlocked ? '今日の作戦は登録済みです' : '今日の作戦を考える'}</button>
       </Card>
@@ -924,7 +942,7 @@ const EMPTY_PICK = { text: '', pick: null };
 // 候補をそのまま使えば候補の入力元、1文字でも編集したら custom
 const pickSource = s => (s.pick && s.text.trim() === s.pick.text ? s.pick.source : 'custom');
 
-function ChipPick({ id, title, hint, items, state, setState, maxLength, placeholder, example }) {
+function ChipPick({ id, title, hint, note, items, state, setState, maxLength, placeholder, example }) {
   const cur = state.text.trim();
   const list = items.slice(0, MAX_CANDIDATES);
   return (
@@ -939,6 +957,7 @@ function ChipPick({ id, title, hint, items, state, setState, maxLength, placehol
         placeholder={list.length === 0 ? placeholder : '自分の言葉で入力'}
         aria-describedby={hint ? `${id}-hint` : undefined}
       />
+      {note && <small className="muted example-hint">{note}</small>}
       {list.length > 0 ? (
         <div className="ref-box">
           <small className="ref-title">参考にする</small>
@@ -957,7 +976,7 @@ function ChipPick({ id, title, hint, items, state, setState, maxLength, placehol
           </div>
         </div>
       ) : (
-        example && <small className="muted example-hint">{example}</small>
+        !note && example && <small className="muted example-hint">{example}</small>
       )}
     </Card>
   );
@@ -983,9 +1002,11 @@ function Plan({ profile, records, save, saving, back }) {
     [profile, records]
   );
   const stepItems = useMemo(() => {
-    const usedSteps = cleanList(records.map(r => r.firstStepText));
-    const customSaved = listOf(profile.savedFirstSteps).filter(s => !STEPS.includes(s) || usedSteps.includes(s));
-    return buildCandidates(profile.preferredFirstSteps, [...usedSteps, ...customSaved]);
+    const usedSteps = cleanList(records.map(r => r.firstStepText)).filter(s => !isExcludedStepCandidate(s));
+    const customSaved = listOf(profile.savedFirstSteps)
+      .filter(s => (!STEPS.includes(s) || usedSteps.includes(s)) && !isExcludedStepCandidate(s));
+    const preferred = listOf(profile.preferredFirstSteps).filter(s => !isExcludedStepCandidate(s));
+    return buildCandidates(preferred, [...usedSteps, ...customSaved]);
   }, [profile, records]);
   const i = intention.text.trim(), e = excuse.text.trim(), s = step.text.trim();
   const valid = i && i.length <= LIMITS.intention && e && e.length <= LIMITS.excuse && s && s.length <= LIMITS.step;
@@ -996,27 +1017,28 @@ function Plan({ profile, records, save, saving, back }) {
       <p className="muted">候補を参考にしながら、自分の言葉で書いてください。</p>
       <ChipPick
         id="plan-intention"
-        title="今日、したいと思っていることは？"
-        hint="候補を参考にしながら、自分の言葉で書いてください。"
+        title="今日、やっておきたいことは？"
+        hint="生活の中で、今日できたらいいなと思うことを書いてください。"
         items={intentionItems} state={intention} setState={setIntention}
         maxLength={LIMITS.intention} placeholder="例：机の上を片付けたい"
         example="入力例：机の上を片付けたい／洗濯物をしまいたい／風呂に入りたい"
       />
       <ChipPick
         id="plan-excuse"
-        title="できなさそうな理由（言い訳）は？"
-        hint="候補を参考にしながら、自分の言葉で書いてください。"
+        title="それをやらないとしたら、どんな言い訳をしそう？"
+        hint="始める前に、自分の中で出てきそうな言葉を書いてください。"
         items={excuseItems} state={excuse} setState={setExcuse}
         maxLength={LIMITS.excuse} placeholder="例：時間がない"
         example="入力例：どこから手をつけるか分からない／眠い・だるい／時間がない"
       />
       <ChipPick
         id="plan-method"
-        title="その言い訳がある今日は、どうする？"
-        hint="少しだけ試す、別のやり方にする、今日は休んで後日に回すなど、今日の状況に合った一歩を自分の言葉で書いてください。"
+        title="その言い訳があっても、何ならできそう？"
+        hint="今日のうちにできて、実行したかを後から判断できる小さな動作を書いてください。"
+        note="例：ゴミを1つ捨てる／食器を1枚、流しへ運ぶ／必要な物を1つ出す ｜ 避ける例：明日やる／後でやる／今日は休む／頑張る／できるところまで進める（休息や予定変更は、翌日の振り返りで「取り組めなかった」を選び任意メモへ記録できます）"
         items={stepItems} state={step} setState={setStep}
-        maxLength={LIMITS.step} placeholder="例：1つだけ片付ける／明日の朝に回す／今日は休む"
-        example="入力例：ゴミを1つ捨てる／5分だけ試す／今日は休んで明日に回す"
+        maxLength={LIMITS.step} placeholder="例：ゴミを1つ捨てる"
+        example="入力例：ゴミを1つ捨てる／食器を1枚、流しへ運ぶ／必要な物を1つ出す"
       />
       {valid && (
         <Card>
@@ -1152,12 +1174,12 @@ function Review({ item, profile, save, saving, back }) {
       <button type="button" className="back" onClick={back}>← ホームへ</button>
       <h1>振り返り</h1>
       <Card>
-        <p className="pair"><span>少し整えたいこと</span><b>{intentionOf(item)}</b></p>
-        <p className="pair"><span>予測した理由</span><b>{item.predictedExcuse}</b></p>
+        <p className="pair"><span>今日、やっておきたいこと</span><b>{intentionOf(item)}</b></p>
+        <p className="pair"><span>予測した言い訳</span><b>{item.predictedExcuse}</b></p>
         <p className="pair"><span>最初に決めた一歩</span><b>{item.firstStepText}</b></p>
       </Card>
       <Card>
-        <h2 id="review-status-heading">前回『少し整えたい』と思ったことに対して、何か取り組めましたか？</h2>
+        <h2 id="review-status-heading">前回「やっておきたい」と思ったことに対して、何か取り組めましたか？</h2>
         <div className="choices" role="radiogroup" aria-labelledby="review-status-heading">
           {ACTION_STATUS_OPTIONS.map(opt => {
             const selected = actionStatus === opt.value;
@@ -1209,12 +1231,12 @@ function Review({ item, profile, save, saving, back }) {
       )}
       {actionStatus === 'not_acted' && (
         <Card>
-          <h2 id="review-match-heading">事前に予測した理由は、実際にも当てはまりましたか？</h2>
-          <p className="muted">予測した理由：{item.predictedExcuse}</p>
+          <h2 id="review-match-heading">事前に予測した言い訳は、実際にも当てはまりましたか？</h2>
+          <p className="muted">予測した言い訳：{item.predictedExcuse}</p>
           <div className="choices" role="radiogroup" aria-labelledby="review-match-heading">
             {[
               { value: 'yes', label: '当てはまった' },
-              { value: 'no', label: '別の理由だった' },
+              { value: 'no', label: '別の言い訳だった' },
               { value: 'unknown', label: 'よく分からない' }
             ].map(opt => {
               const selected = match === opt.value;
@@ -1241,7 +1263,7 @@ function Review({ item, profile, save, saving, back }) {
           {match === 'no' && (
             <>
               <label htmlFor="actual-excuse-input">
-                実際の理由
+                実際の言い訳
                 <input
                   id="actual-excuse-input"
                   ref={actualRef}
@@ -1258,7 +1280,7 @@ function Review({ item, profile, save, saving, back }) {
                 />
               </label>
               {error === 'actual' && (
-                <p id="actual-excuse-error" className="field-error" role="alert">実際の理由を入力してください。</p>
+                <p id="actual-excuse-error" className="field-error" role="alert">実際の言い訳を入力してください。</p>
               )}
               {actualOptions.length > 0 && (
                 <div className="ref-box">
@@ -1272,7 +1294,7 @@ function Review({ item, profile, save, saving, back }) {
               )}
               <label className="check">
                 <input type="checkbox" checked={addActual} onChange={e => setAddActual(e.target.checked)} />
-                この理由を言い訳集にも追加する
+                この言い訳を言い訳集にも追加する
               </label>
             </>
           )}
@@ -1301,7 +1323,7 @@ function Review({ item, profile, save, saving, back }) {
             }}
             placeholder={actionStatus === 'acted'
               ? '例：最初にコップを洗い、その後に皿も2枚洗った'
-              : '例：帰宅が遅くなり、そのまま休んだ'}
+              : '例：今日は休息日にした／帰宅が遅くなり、明日に回した'}
             aria-invalid={error === 'memoLength' || reviewMemo.trim().length > LIMITS.memo}
             aria-describedby={error === 'memoLength' ? 'review-memo-hint review-memo-error' : 'review-memo-hint'}
           />
@@ -1323,7 +1345,7 @@ function MyRecords({ records, profile, editReview }) {
   const [view, setView] = useState('history');
   const titleMap = {
     history: '振り返り履歴',
-    reasons: '未着手の理由',
+    reasons: '未着手の言い訳',
     steps: '取り組めた記録'
   };
   return (
@@ -1334,7 +1356,7 @@ function MyRecords({ records, profile, editReview }) {
       </div>
       <div className="record-switch three">
         <button type="button" className={view === 'history' ? 'on' : ''} onClick={() => setView('history')}>履歴</button>
-        <button type="button" className={view === 'reasons' ? 'on' : ''} onClick={() => setView('reasons')}>理由</button>
+        <button type="button" className={view === 'reasons' ? 'on' : ''} onClick={() => setView('reasons')}>言い訳</button>
         <button type="button" className={view === 'steps' ? 'on' : ''} onClick={() => setView('steps')}>集計</button>
       </div>
       {view === 'history' && <RecordHistoryList records={records} editReview={editReview} />}
@@ -1362,14 +1384,14 @@ function RecordHistoryList({ records, editReview }) {
               <strong>{r.recordDate || '記録'}</strong>
               <span className={`result-badge ${getReviewBadgeClass(r)}`}>{getReviewLabel(r)}</span>
             </div>
-            <p className="pair"><span>今日したいこと</span><b>{intentionOf(r)}</b></p>
-            <p className="pair"><span>言い訳</span><b>{r.predictedExcuse || '—'}</b></p>
+            <p className="pair"><span>今日、やっておきたいこと</span><b>{intentionOf(r)}</b></p>
+            <p className="pair"><span>予測した言い訳</span><b>{r.predictedExcuse || '—'}</b></p>
             <p className="pair"><span>最初に決めた一歩</span><b>{r.firstStepText || '—'}</b></p>
             {memo && (
               <p className="pair"><span>メモ</span><b>{memo}</b></p>
             )}
             {rev.actionStatus === 'not_acted' && r.predictionMatched === 'no' && r.actualExcuse && (
-              <p className="pair"><span>実際の理由</span><b>{r.actualExcuse}</b></p>
+              <p className="pair"><span>実際の言い訳</span><b>{r.actualExcuse}</b></p>
             )}
             {rev.actionStatus && (
               <button type="button" className="secondary" onClick={() => editReview(r)}>振り返りを編集</button>
@@ -1395,7 +1417,7 @@ function ReasonList({ records, profile }) {
   }, [records, profile]);
   return (
     <>
-      <p className="muted">取り組めなかった日に記録された理由の回数です。</p>
+      <p className="muted">取り組めなかった日に記録された言い訳の回数です。</p>
       {data.length === 0
         ? <Card><p className="muted">まだ登録された言い訳がありません。</p></Card>
         : data.map((x, i) => <Card key={x.name}><div className="rank"><b>{i + 1}</b><h2>{x.name}</h2><strong>{x.count}回</strong></div></Card>)
@@ -1505,7 +1527,7 @@ function Post({ post, uid, react, hidePost }) {
         {post.ownerUid === uid && <small className="yours">あなたの記録</small>}
       </div>
       <div className="community-plan sentence">
-        <p>「{excuse}」時でも、<br /><strong>{post.firstStepText || '一歩は未登録'}</strong>ならできそうかも</p>
+        <p>「{excuse}」という言い訳があっても、<br /><strong>{post.firstStepText || '一歩は未登録'}</strong>ならできるかも。</p>
       </div>
       <div className="reacts">
         {REACTIONS.map(r => (
