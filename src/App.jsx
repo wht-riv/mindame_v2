@@ -811,7 +811,7 @@ function PreferencePickers({ intentions, setIntentions, excuses, setExcuses }) {
   return (
     <>
       <MultiPick
-        title="よく「やっておきたい」と思うこと（1〜3個）"
+        title="よく「できたらいいな」と思うこと（1〜3個）"
         hint="毎日の質問で、ここで選んだものが候補として表示されます。自分で書いて追加することもできます。"
         presets={INTENTION_PRESETS} value={intentions} setValue={setIntentions}
         maxLength={LIMITS.intention} placeholder="自分で書く（例：机の上を片付けたい）"
@@ -834,7 +834,7 @@ function Onboard({ submit }) {
     <div className="stack">
       <h1>最初の設定</h1>
       <Card>
-        <p>毎日、その日にやっておきたいことを1つ決めます。同じことでも別のことでもかまいません。</p>
+        <p>毎日、その日にできたらいいなと思うことを1つ決めます。同じことでも別のことでもかまいません。</p>
       </Card>
       <Card>
         <label className="check">
@@ -860,7 +860,7 @@ function PreferenceSetup({ profile, submit }) {
     <div className="stack">
       <h1>追加の設定</h1>
       <Card>
-        <p>毎日の質問で表示する候補を選びます。毎日、その日にやっておきたいことを1つ決めます。同じことでも別のことでもかまいません。</p>
+        <p>毎日の質問で表示する候補を選びます。毎日、その日にできたらいいなと思うことを1つ決めます。同じことでも別のことでもかまいません。</p>
       </Card>
       <PreferencePickers intentions={intentions} setIntentions={setIntentions} excuses={excuses} setExcuses={setExcuses} />
       <button
@@ -875,9 +875,9 @@ function PreferenceSetup({ profile, submit }) {
 function TripleCard({ intention, excuse, step }) {
   return (
     <>
-      <p className="pair"><span>今日、やっておきたいこと</span><b>{intention}</b></p>
+      <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{intention}</b></p>
       <p className="pair"><span>予測した言い訳</span><b>{excuse}</b></p>
-      <p className="pair"><span>最初に決めた一歩</span><b>{step}</b></p>
+      <p className="pair"><span>できそうだと考えた一歩</span><b>{step}</b></p>
       <p className="plan-sentence">「{excuse}」という言い訳があっても、<br /><strong>{step}</strong>ならできるかも。</p>
     </>
   );
@@ -900,8 +900,8 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
         <h2>振り返り</h2>
         {pending ? (
           <>
-            <p className="pair"><span>今日、やっておきたいこと</span><b>{intentionOf(pending)}</b></p>
-            <p className="pair"><span>最初に決めた一歩</span><b>{pending.firstStepText}</b></p>
+            <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{intentionOf(pending)}</b></p>
+            <p className="pair"><span>できそうだと考えた一歩</span><b>{pending.firstStepText}</b></p>
             {pendingLocked
               ? <p className="muted">振り返りは翌朝4:00からできます。</p>
               : <button className="primary" onClick={() => review()}>振り返る</button>}
@@ -912,7 +912,7 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
               <strong>前回の振り返り</strong>
               <span className={`result-badge ${getReviewBadgeClass(latestReviewed)}`}>{getReviewLabel(latestReviewed)}</span>
             </div>
-            <p className="pair"><span>今日、やっておきたいこと</span><b>{intentionOf(latestReviewed)}</b></p>
+            <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{intentionOf(latestReviewed)}</b></p>
             {latestMemo && (
               <p className="pair"><span>メモ</span><b>{latestMemo}</b></p>
             )}
@@ -930,7 +930,7 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
             <span className="done">記録済み</span>
           </>
         ) : (
-          <p>今日、やっておきたいことと、出てきそうな言い訳を出し、その言い訳があってもできそうな一歩を考えます。</p>
+          <p>今日、できたらいいなと思うことと、出てきそうな言い訳を出し、その言い訳があってもできそうな一歩を考えます。</p>
         )}
         <button className="primary" disabled={planBlocked} onClick={plan}>{planBlocked ? '今日の作戦は登録済みです' : '今日の作戦を考える'}</button>
       </Card>
@@ -1017,8 +1017,8 @@ function Plan({ profile, records, save, saving, back }) {
       <p className="muted">候補を参考にしながら、自分の言葉で書いてください。</p>
       <ChipPick
         id="plan-intention"
-        title="今日、やっておきたいことは？"
-        hint="生活の中で、今日できたらいいなと思うことを書いてください。"
+        title="今日、できたらいいなと思うことは？"
+        hint="今日の生活の中で、少しでもできたらいいことを書いてください。"
         items={intentionItems} state={intention} setState={setIntention}
         maxLength={LIMITS.intention} placeholder="例：机の上を片付けたい"
         example="入力例：机の上を片付けたい／洗濯物をしまいたい／風呂に入りたい"
@@ -1174,12 +1174,12 @@ function Review({ item, profile, save, saving, back }) {
       <button type="button" className="back" onClick={back}>← ホームへ</button>
       <h1>振り返り</h1>
       <Card>
-        <p className="pair"><span>今日、やっておきたいこと</span><b>{intentionOf(item)}</b></p>
+        <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{intentionOf(item)}</b></p>
         <p className="pair"><span>予測した言い訳</span><b>{item.predictedExcuse}</b></p>
-        <p className="pair"><span>最初に決めた一歩</span><b>{item.firstStepText}</b></p>
+        <p className="pair"><span>できそうだと考えた一歩</span><b>{item.firstStepText}</b></p>
       </Card>
       <Card>
-        <h2 id="review-status-heading">前回「やっておきたい」と思ったことに対して、何か取り組めましたか？</h2>
+        <h2 id="review-status-heading">前回『できたらいいな』と思ったことに対して、何か取り組めましたか？</h2>
         <div className="choices" role="radiogroup" aria-labelledby="review-status-heading">
           {ACTION_STATUS_OPTIONS.map(opt => {
             const selected = actionStatus === opt.value;
@@ -1384,9 +1384,9 @@ function RecordHistoryList({ records, editReview }) {
               <strong>{r.recordDate || '記録'}</strong>
               <span className={`result-badge ${getReviewBadgeClass(r)}`}>{getReviewLabel(r)}</span>
             </div>
-            <p className="pair"><span>今日、やっておきたいこと</span><b>{intentionOf(r)}</b></p>
+            <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{intentionOf(r)}</b></p>
             <p className="pair"><span>予測した言い訳</span><b>{r.predictedExcuse || '—'}</b></p>
-            <p className="pair"><span>最初に決めた一歩</span><b>{r.firstStepText || '—'}</b></p>
+            <p className="pair"><span>できそうだと考えた一歩</span><b>{r.firstStepText || '—'}</b></p>
             {memo && (
               <p className="pair"><span>メモ</span><b>{memo}</b></p>
             )}
@@ -1520,14 +1520,20 @@ function Community({ posts, uid, react, hidePost }) {
 function Post({ post, uid, react, hidePost }) {
   const title = post.dailyIntentionText || post.goalText || '—';
   const excuse = post.predictedExcuse || post.excuseText || '';
+  const step = post.firstStepText || '一歩は未登録';
   return (
     <Card className="post">
-      <div className="post-head">
-        <strong title={title}>{title}</strong>
-        {post.ownerUid === uid && <small className="yours">あなたの記録</small>}
-      </div>
+      {post.ownerUid === uid && (
+        <div className="post-head">
+          <span />
+          <small className="yours">あなたの記録</small>
+        </div>
+      )}
+      <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{title}</b></p>
+      <p className="pair"><span>予測した言い訳</span><b>{excuse || '—'}</b></p>
+      <p className="pair"><span>できそうだと考えた一歩</span><b>{step}</b></p>
       <div className="community-plan sentence">
-        <p>「{excuse}」という言い訳があっても、<br /><strong>{post.firstStepText || '一歩は未登録'}</strong>ならできるかも。</p>
+        <p>「{excuse}」という言い訳があっても、<br /><strong>{step}</strong>ならできるかも。</p>
       </div>
       <div className="reacts">
         {REACTIONS.map(r => (
