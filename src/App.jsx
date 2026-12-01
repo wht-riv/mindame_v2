@@ -237,7 +237,12 @@ function summarizeReviews(records) {
     }
   };
 }
-const intentionOf = r => (r && (r.dailyIntentionText || r.goalText)) || '登録された行動';
+const intentionOf = r => (
+  r && (
+    (typeof r.dailyIntentionText === 'string' && r.dailyIntentionText.trim())
+    || (typeof r.goalText === 'string' && r.goalText.trim())
+  )
+) || '今日の作戦';
 const normalizeReactionType = t => (t === 'seed' ? 'dekisou' : t);
 
 export default function App() {
@@ -872,14 +877,21 @@ function PreferenceSetup({ profile, submit }) {
   );
 }
 
-function TripleCard({ intention, excuse, step }) {
+function TripleCard({ intention, excuse, step, badge = null }) {
+  const title = (typeof intention === 'string' && intention.trim()) || '今日の作戦';
+  const excuseText = typeof excuse === 'string' ? excuse.trim() : '';
+  const stepText = (typeof step === 'string' && step.trim()) || '一歩は未登録';
   return (
-    <>
-      <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{intention}</b></p>
-      <p className="pair"><span>予測した言い訳</span><b>{excuse}</b></p>
-      <p className="pair"><span>できそうだと考えた一歩</span><b>{step}</b></p>
-      <p className="plan-sentence">「{excuse}」という言い訳があっても、<br /><strong>{step}</strong>ならできるかも。</p>
-    </>
+    <div className="minimal-plan">
+      <div className="minimal-plan-head">
+        <h3 className="minimal-plan-title">{title}</h3>
+        {badge}
+      </div>
+      <p className="minimal-plan-sentence">
+        「{excuseText}」時でも、<br />
+        <strong>{stepText}</strong>ならできるかも。
+      </p>
+    </div>
   );
 }
 
@@ -922,17 +934,26 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
           <p className="muted">振り返る記録はありません。</p>
         )}
       </Card>
-      <Card>
-        <h2>今日の作戦</h2>
+      <Card className={current ? 'minimal-card' : ''}>
         {current ? (
           <>
-            <TripleCard intention={intentionOf(current)} excuse={current.predictedExcuse} step={current.firstStepText} />
-            <span className="done">記録済み</span>
+            <TripleCard
+              intention={intentionOf(current)}
+              excuse={current.predictedExcuse}
+              step={current.firstStepText}
+              badge={<span className="done minimal-badge">記録済み</span>}
+            />
+            {!planBlocked && (
+              <button className="primary minimal-card-cta" onClick={plan}>今日の作戦を考える</button>
+            )}
           </>
         ) : (
-          <p>今日、できたらいいなと思うことと、出てきそうな言い訳を出し、その言い訳があってもできそうな一歩を考えます。</p>
+          <>
+            <h2>今日の作戦</h2>
+            <p>今日、できたらいいなと思うことと、出てきそうな言い訳を出し、その言い訳があってもできそうな一歩を考えます。</p>
+            <button className="primary" disabled={planBlocked} onClick={plan}>今日の作戦を考える</button>
+          </>
         )}
-        <button className="primary" disabled={planBlocked} onClick={plan}>{planBlocked ? '今日の作戦は登録済みです' : '今日の作戦を考える'}</button>
       </Card>
     </div>
   );
@@ -1064,14 +1085,14 @@ function Plan({ profile, records, save, saving, back }) {
 }
 
 function PublicExcuse({ draft, publish }) {
-  const intention = draft.dailyIntentionText || draft.intention || '';
+  const intention = draft.dailyIntentionText || draft.goalText || draft.intention || '今日の作戦';
   const excuse = draft.predictedExcuse || draft.excuse || '';
   const step = draft.firstStepText || draft.step || '';
   return (
     <div className="stack">
       <p className="eyebrow">記録しました</p>
       <h1>今日の作戦</h1>
-      <Card>
+      <Card className="minimal-card">
         <TripleCard intention={intention} excuse={excuse} step={step} />
       </Card>
       <Card>
@@ -1518,24 +1539,19 @@ function Community({ posts, uid, react, hidePost }) {
 }
 
 function Post({ post, uid, react, hidePost }) {
-  const title = post.dailyIntentionText || post.goalText || '—';
-  const excuse = post.predictedExcuse || post.excuseText || '';
-  const step = post.firstStepText || '一歩は未登録';
+  const title = intentionOf(post);
+  const excuse = (post.predictedExcuse || post.excuseText || '').trim();
+  const step = (post.firstStepText || '').trim() || '一歩は未登録';
+  const isMine = post.ownerUid === uid;
   return (
-    <Card className="post">
-      {post.ownerUid === uid && (
-        <div className="post-head">
-          <span />
-          <small className="yours">あなたの記録</small>
-        </div>
-      )}
-      <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{title}</b></p>
-      <p className="pair"><span>予測した言い訳</span><b>{excuse || '—'}</b></p>
-      <p className="pair"><span>できそうだと考えた一歩</span><b>{step}</b></p>
-      <div className="community-plan sentence">
-        <p>「{excuse}」という言い訳があっても、<br /><strong>{step}</strong>ならできるかも。</p>
-      </div>
-      <div className="reacts">
+    <Card className="post minimal-card">
+      <TripleCard
+        intention={title}
+        excuse={excuse}
+        step={step}
+        badge={isMine ? <small className="yours minimal-badge">あなたの記録</small> : null}
+      />
+      <div className="reacts minimal-reacts">
         {REACTIONS.map(r => (
           <button
             key={r.id}
@@ -1546,7 +1562,11 @@ function Post({ post, uid, react, hidePost }) {
           >{r.icon} {r.label} <span>{(post.counts && post.counts[r.id]) || 0}</span></button>
         ))}
       </div>
-      {post.ownerUid === uid && <button type="button" className="hide" onClick={() => hidePost(post)}>共有を取り消す</button>}
+      {isMine && (
+        <div className="post-actions">
+          <button type="button" className="hide post-hide" onClick={() => hidePost(post)}>共有を取り消す</button>
+        </div>
+      )}
     </Card>
   );
 }
