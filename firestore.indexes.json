@@ -5,7 +5,6 @@
       "queryScope": "COLLECTION",
       "fields": [
         { "fieldPath": "communityId", "order": "ASCENDING" },
-        { "fieldPath": "studyPhase", "order": "ASCENDING" },
         { "fieldPath": "isVisible", "order": "ASCENDING" },
         { "fieldPath": "createdAt", "order": "DESCENDING" }
       ]

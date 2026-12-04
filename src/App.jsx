@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocs, limit, orderBy, query, serverTimestamp, setDoc, Timestamp, updateDoc, where } from 'firebase/firestore';
 import { db, firebaseReady, ensureAnonymousUser } from './firebase.js';
 
-const APP_VERSION = '6.1.0';
+const APP_VERSION = '6.2.0';
 
 const EXCUSES = [
   'どこから手をつけるか分からない',
@@ -91,47 +91,65 @@ const REACTIONS = [
 
 const LIMITS = { intention: 80, excuse: 60, step: 80, memo: 200 };
 const SK = 'mindameParticipantCodeV53';
+const cleanCode = v => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 20);
 
-// ---- 参加コード → 研究条件（参加者向けUIには一切表示しない）----
-function getCommunityFromCode(rawCode) {
-  const code = String(rawCode || '')
-    .trim()
-    .toUpperCase();
-
-  if (/^A-\d{2}$/.test(code)) {
-    return {
-      participantCode: code,
-      cohortId: 'club_existing',
-      communityId: 'community_a',
-      studyPhase: 'main'
-    };
+// ---- チーム構成（A / B / X）----
+const TEAM_CONFIGS = {
+  community_a: {
+    label: 'Aチーム',
+    communityId: 'community_a',
+    studyPhase: 'main',
+    cohortId: 'club_existing'
+  },
+  community_b: {
+    label: 'Bチーム',
+    communityId: 'community_b',
+    studyPhase: 'main',
+    cohortId: 'class_new'
+  },
+  community_x: {
+    label: 'Xチーム',
+    communityId: 'community_x',
+    studyPhase: 'pilot',
+    cohortId: 'seminar_pilot'
   }
+};
+const SELECTABLE_TEAM_IDS = ['community_a', 'community_b'];
+const VALID_COMMUNITY_IDS = ['community_a', 'community_b', 'community_x'];
 
-  if (/^B-\d{2}$/.test(code)) {
-    return {
-      participantCode: code,
-      cohortId: 'class_new',
-      communityId: 'community_b',
-      studyPhase: 'main'
-    };
+function getEffectiveTeam(profile) {
+  if (!profile || typeof profile !== 'object') {
+    return { communityId: null, studyPhase: null, cohortId: null, isValid: false };
   }
-
-  return null;
+  const effectiveCommunityId = profile.communityId || 'community_x';
+  const effectiveStudyPhase = profile.studyPhase || 'pilot';
+  const effectiveCohortId = profile.cohortId || 'seminar_pilot';
+  const expected = TEAM_CONFIGS[effectiveCommunityId];
+  const isValid = !!expected
+    && VALID_COMMUNITY_IDS.includes(effectiveCommunityId)
+    && effectiveStudyPhase === expected.studyPhase
+    && effectiveCohortId === expected.cohortId;
+  return {
+    communityId: effectiveCommunityId,
+    studyPhase: effectiveStudyPhase,
+    cohortId: effectiveCohortId,
+    isValid
+  };
 }
 
-const MAIN_COMMUNITY_IDS = ['community_a', 'community_b'];
-// 本実験の「みんな」を利用できるプロフィールか（パイロット・旧データは false）
-const hasValidCommunity = p => !!p && p.studyPhase === 'main' && MAIN_COMMUNITY_IDS.includes(p.communityId);
-// 分析用に records / events / publicPostsV4 へ複製する研究条件（未設定の旧プロフィールは null）
-const cohortFieldsOf = p => ({
-  studyPhase: (p && typeof p.studyPhase === 'string') ? p.studyPhase : null,
-  cohortId: (p && typeof p.cohortId === 'string') ? p.cohortId : null,
-  communityId: (p && typeof p.communityId === 'string') ? p.communityId : null
-});
+// 分析用に records / events / publicPostsV4 へ複製する研究条件（既存プロフィールは X チーム互換）
+const cohortFieldsOf = p => {
+  const t = getEffectiveTeam(p);
+  return {
+    studyPhase: t.studyPhase,
+    cohortId: t.cohortId,
+    communityId: t.communityId
+  };
+};
 
-const MSG_INVALID_CODE = '参加番号を確認してください。\n案内された番号を半角で入力してください。';
+const MSG_INVALID_CODE = '参加番号を確認してください。\n案内された番号を3文字以上の半角英数字で入力してください。';
 const MSG_CODE_LOCKED = '登録済みの参加番号は変更できません。\n変更が必要な場合は研究担当者へご連絡ください。';
-const MSG_NO_COMMUNITY = 'コミュニティ情報を確認できませんでした。\n研究担当者へご連絡ください。';
+const MSG_NO_COMMUNITY = 'チーム情報を確認できませんでした。\n研究担当者へご連絡ください。';
 const uniq = xs => xs.filter((x, i, a) => x && a.indexOf(x) === i);
 
 // URL ?demo=1 でデモモード初期値を決定
@@ -293,8 +311,9 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [authFailed, setAuthFailed] = useState(false);
   const [uid, setUid] = useState('');
-  const [code, setCode] = useState(localStorage.getItem(SK) || '');
+  const [code, setCode] = useState('');
   const [codeIn, setCodeIn] = useState('');
+  const [selectedTeam, setSelectedTeam] = useState('');
   const [entryError, setEntryError] = useState('');
   const [notice, setNotice] = useState('');
   const [profile, setProfile] = useState(null);
@@ -302,6 +321,8 @@ export default function App() {
   const [loadFailed, setLoadFailed] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const [shareError, setShareError] = useState('');
   const [records, setRecords] = useState([]);
   const [posts, setPosts] = useState([]);
   const [tab, setTab] = useState('home');
@@ -310,6 +331,7 @@ export default function App() {
   const [shareDraft, setShareDraft] = useState(null);
   const [toast, setToast] = useState('');
   const [demoMode, setDemoMode] = useState(urlDemo);
+  const effectiveTeam = useMemo(() => getEffectiveTeam(profile), [profile]);
 
   const msg = t => { setToast(t); setTimeout(() => setToast(''), 2200) };
   const toggleDemo = () => setDemoMode(v => !v);
@@ -405,26 +427,37 @@ export default function App() {
 
   function enter() {
     if (profile) { setEntryError(MSG_CODE_LOCKED); return; }
-    const assigned = getCommunityFromCode(codeIn);
-    if (!assigned) { setEntryError(MSG_INVALID_CODE); return; }
+    const c = cleanCode(codeIn);
+    if (c.length < 3) { setEntryError(MSG_INVALID_CODE); return; }
     setEntryError('');
-    localStorage.setItem(SK, assigned.participantCode);
-    setCode(assigned.participantCode);
+    setSelectedTeam('');
+    setCode(c);
+  }
+
+  function confirmTeam(teamId) {
+    if (profile) { setNotice(MSG_CODE_LOCKED); return; }
+    if (!SELECTABLE_TEAM_IDS.includes(teamId)) return;
+    setSelectedTeam(teamId);
   }
 
   async function onboard(v) {
     try {
-      const assigned = getCommunityFromCode(code);
-      if (!assigned) {
-        localStorage.removeItem(SK);
+      const c = cleanCode(code);
+      if (c.length < 3) {
         setCode('');
+        setSelectedTeam('');
         setEntryError(MSG_INVALID_CODE);
         return;
       }
+      if (!SELECTABLE_TEAM_IDS.includes(selectedTeam)) {
+        setSelectedTeam('');
+        return;
+      }
+      const team = TEAM_CONFIGS[selectedTeam];
       const ref = doc(db, 'participantsV4', uid);
       const existing = await getDoc(ref);
       if (existing.exists()) {
-        // 既存プロフィールは上書きしない（参加番号・研究条件の変更防止）
+        // 既存プロフィールは上書きしない（参加番号・チームの変更防止）
         setNotice(MSG_CODE_LOCKED);
         await loadAll();
         return;
@@ -433,10 +466,10 @@ export default function App() {
       const excuses = cleanList(v.excuses);
       const base = {
         ownerUid: uid,
-        participantCode: assigned.participantCode,
-        studyPhase: assigned.studyPhase,
-        cohortId: assigned.cohortId,
-        communityId: assigned.communityId,
+        participantCode: c,
+        communityId: team.communityId,
+        studyPhase: team.studyPhase,
+        cohortId: team.cohortId,
         customExcuses: excuses,
         preferredDailyIntentions: intentions,
         preferredExcuses: excuses,
@@ -444,6 +477,9 @@ export default function App() {
         appVersion: APP_VERSION
       };
       await setDoc(ref, { ...base, consentedAt: serverTimestamp(), createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+      localStorage.setItem(SK, c);
+      setCode(c);
+      setSelectedTeam('');
       setProfile(base);
     } catch (e) {
       logError('write', 'onboard', e);
@@ -556,6 +592,7 @@ export default function App() {
         predictedExcuse: excuse,
         firstStepText: step
       });
+      setShareError('');
       setFlow('publish');
       msg('今日の作戦を記録しました。');
     } catch (e) {
@@ -568,40 +605,58 @@ export default function App() {
   }
 
   async function publishExcuse(share) {
-    try {
-      if (share && shareDraft) {
-        // communityId 等はフォームやURLからではなく、保存済みプロフィールからのみ取得する
-        if (!hasValidCommunity(profile)) {
-          msg(MSG_NO_COMMUNITY);
-        } else {
-          const textIntention = (shareDraft.dailyIntentionText ?? shareDraft.intention ?? '').trim();
-          const textExcuse = (shareDraft.predictedExcuse ?? shareDraft.excuse ?? '').trim();
-          const textStep = (shareDraft.firstStepText ?? shareDraft.step ?? '').trim();
-          const ref = await addDoc(collection(db, 'publicPostsV4'), {
-            ownerUid: uid,
-            participantCode: profile.participantCode,
-            studyPhase: profile.studyPhase,
-            cohortId: profile.cohortId,
-            communityId: profile.communityId,
-            dailyIntentionText: textIntention,
-            goalText: textIntention,
-            predictedExcuse: textExcuse,
-            excuseText: textExcuse,
-            firstStepText: textStep,
-            isVisible: true,
-            appVersion: APP_VERSION,
-            createdAt: serverTimestamp(),
-            hiddenAt: null
-          });
-          logEvent('post_shared', { recordId: shareDraft.recordId, postId: ref.id });
-          msg('匿名で共有しました。');
-        }
-      }
-    } catch (e) {
-      logError('share', 'publishExcuse', e);
-      msg('共有できませんでした。');
+    if (!share) {
+      setShareError('');
+      setShareDraft(null);
+      setFlow(null);
+      setTab('home');
+      return;
     }
-    setShareDraft(null); setFlow(null); setTab('home');
+    if (!shareDraft || sharing) return;
+    // communityId 等はフォームやURLからではなく、保存済みプロフィールからのみ取得する
+    const team = getEffectiveTeam(profile);
+    if (!team.isValid) {
+      setShareError(MSG_NO_COMMUNITY);
+      msg(MSG_NO_COMMUNITY);
+      return;
+    }
+    setSharing(true);
+    setShareError('');
+    try {
+      const textIntention = (shareDraft.dailyIntentionText ?? shareDraft.intention ?? '').trim();
+      const textExcuse = (shareDraft.predictedExcuse ?? shareDraft.excuse ?? '').trim();
+      const textStep = (shareDraft.firstStepText ?? shareDraft.step ?? '').trim();
+      const ref = await addDoc(collection(db, 'publicPostsV4'), {
+        ownerUid: uid,
+        participantCode: (profile && profile.participantCode) || code,
+        communityId: team.communityId,
+        studyPhase: team.studyPhase,
+        cohortId: team.cohortId,
+        dailyIntentionText: textIntention,
+        goalText: textIntention,
+        predictedExcuse: textExcuse,
+        excuseText: textExcuse,
+        firstStepText: textStep,
+        isVisible: true,
+        appVersion: APP_VERSION,
+        createdAt: serverTimestamp(),
+        hiddenAt: null
+      });
+      logEvent('post_shared', { recordId: shareDraft.recordId, postId: ref.id });
+      setShareDraft(null);
+      setFlow(null);
+      setTab('home');
+      msg('匿名で共有しました。');
+    } catch (e) {
+      console.error('publishExcuse Firebase error:', e?.code, e?.message, e);
+      logError('share', 'publishExcuse', e);
+      const errCode = (e && e.code) ? `（${e.code}）` : '';
+      const shortErr = `共有できませんでした${errCode}。通信状況を確認してもう一度お試しください。`;
+      setShareError(shortErr);
+      msg(shortErr);
+    } finally {
+      setSharing(false);
+    }
   }
 
   async function openReview(targetRecord = null) {
@@ -729,14 +784,14 @@ export default function App() {
   }
 
   async function loadCommunity() {
-    // 有効なコミュニティがないプロフィールでは、全件取得を行わず空のままにする
-    if (!hasValidCommunity(profile)) { setPosts([]); return; }
+    // 有効なチーム情報がないプロフィールでは、全件取得を行わず空のままにする
+    const team = getEffectiveTeam(profile);
+    if (!team.isValid) { setPosts([]); return; }
     try {
-      // 同じ communityId の本実験投稿だけを Firestore クエリで取得する（ブラウザ側での絞り込みはしない）
+      // 同じ communityId の公開投稿だけを Firestore クエリで取得する（A/B/X を完全分離）
       const snap = await getDocs(query(
         collection(db, 'publicPostsV4'),
-        where('communityId', '==', profile.communityId),
-        where('studyPhase', '==', 'main'),
+        where('communityId', '==', team.communityId),
         where('isVisible', '==', true),
         orderBy('createdAt', 'desc'),
         limit(50)
@@ -758,18 +813,22 @@ export default function App() {
       setPosts(all.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)));
       logEvent('community_view', { once: true });
     } catch (e) {
+      console.error('loadCommunity Firebase error:', e?.code, e?.message, e);
       logError('read', 'loadCommunity', e);
-      msg('読み込めませんでした。');
+      const errCode = (e && e.code) ? `（${e.code}）` : '';
+      msg(`読み込めませんでした${errCode}。`);
     }
   }
 
-  useEffect(() => { if (tab === 'community' && uid && profile) loadCommunity() }, [tab, uid, profile && profile.communityId, profile && profile.studyPhase]);
+  useEffect(() => { if (tab === 'community' && uid && profile) loadCommunity() }, [tab, uid, !!profile, effectiveTeam.communityId]);
 
   async function react(post, reactionId) {
     if (!uid) { msg('認証が確認できませんでした。'); return; }
     if (!REACTIONS.some(r => r.id === reactionId)) return;
-    // 同じコミュニティの本実験投稿にだけリアクションできる（Security Rules でも遮断）
-    if (!hasValidCommunity(profile) || post.communityId !== profile.communityId || post.studyPhase !== 'main') return;
+    // 同じチームの投稿にだけリアクションできる（Security Rules でも遮断）
+    const team = getEffectiveTeam(profile);
+    const postCommunityId = post.communityId || 'community_x';
+    if (!team.isValid || postCommunityId !== team.communityId) return;
 
     const prevMyReaction = post.myReaction;
     const prevCounts = { ...(post.counts || { wakaru: 0, sankou: 0, dekisou: 0 }) };
@@ -820,9 +879,12 @@ export default function App() {
   if (loadFailed) return shell(<Card><h1>読み込めませんでした</h1><p className="muted">通信状況を確認して、もう一度お試しください。</p><button className="primary" onClick={() => loadAll()}>再読み込み</button></Card>);
   if (!profileLoaded || loading) return shell(<Loading />);
   if (!profile) {
-    // 新規登録前のみ参加番号を受け付ける。形式外の番号は登録に進ませない
-    if (!code || !getCommunityFromCode(code)) {
+    // 新規登録前：1. 参加番号入力 → 2. チーム選択（A/B） → 3. 最初の設定
+    if (!code || cleanCode(code).length < 3) {
       return shell(<Entry value={codeIn} setValue={v => { setCodeIn(v); if (entryError) setEntryError(''); }} enter={enter} error={entryError} />);
+    }
+    if (!selectedTeam || !SELECTABLE_TEAM_IDS.includes(selectedTeam)) {
+      return shell(<TeamSelect code={code} onConfirm={confirmTeam} onBack={() => { setCode(''); setSelectedTeam(''); }} />);
     }
     return shell(<Onboard submit={onboard} />);
   }
@@ -831,14 +893,14 @@ export default function App() {
     ? (records.find(r => r.id === reviewTarget.id) || reviewTarget)
     : (pending && !pendingLocked ? pending : null);
   if (flow === 'plan') return shell(<Plan profile={profile} records={records} save={savePlan} saving={saving} back={() => setFlow(null)} />);
-  if (flow === 'publish' && shareDraft) return shell(<PublicExcuse draft={shareDraft} publish={publishExcuse} />);
+  if (flow === 'publish' && shareDraft) return shell(<PublicExcuse draft={shareDraft} publish={publishExcuse} sharing={sharing} error={shareError} />);
   if (flow === 'review' && activeReviewItem) return shell(<Review item={activeReviewItem} profile={profile} save={saveReview} saving={saving} back={() => { setReviewTarget(null); setFlow(null); }} />);
   return (
     <Shell demoMode={demoMode} toggleDemo={toggleDemo} profile={profile} toast={toast} notice={notice} closeNotice={() => setNotice('')}>
       <div className="page">
         {tab === 'home' && <Home pending={pending} latestReviewed={latestReviewed} pendingLocked={pendingLocked} current={current} planBlocked={planBlocked} review={openReview} plan={openPlan} />}
         {tab === 'excuses' && <MyRecords records={records} profile={profile} editReview={openReview} />}
-        {tab === 'community' && <Community posts={posts} uid={uid} react={react} hidePost={hidePost} communityReady={hasValidCommunity(profile)} />}
+        {tab === 'community' && <Community posts={posts} uid={uid} react={react} hidePost={hidePost} communityReady={effectiveTeam.isValid} />}
       </div>
       <Nav tab={tab} setTab={setTab} />
     </Shell>
@@ -878,6 +940,61 @@ function Entry({ value, setValue, enter, error }) {
       {error && <p id="entry-error" className="field-error pre-line" role="alert">{error}</p>}
       <button className="primary" onClick={enter}>はじめる</button>
       <small>本名や学籍番号は入力しないでください。</small>
+    </div>
+  );
+}
+
+function TeamSelect({ code, onConfirm, onBack }) {
+  const [picked, setPicked] = useState('');
+  const [confirming, setConfirming] = useState(false);
+  const pickedTeam = SELECTABLE_TEAM_IDS.includes(picked) ? TEAM_CONFIGS[picked] : null;
+  return (
+    <div className="stack">
+      <button type="button" className="back" onClick={onBack}>← 参加番号を修正する</button>
+      <p className="eyebrow">参加番号：{code}</p>
+      <h1>案内されたチームを選んでください</h1>
+      <Card>
+        <div className="choices" role="radiogroup" aria-label="案内されたチーム">
+          {SELECTABLE_TEAM_IDS.map(id => {
+            const t = TEAM_CONFIGS[id];
+            const selected = picked === id;
+            return (
+              <label key={id} className={selected ? 'choice radio-label on' : 'choice radio-label'}>
+                <input
+                  type="radio"
+                  name="teamSelect"
+                  value={id}
+                  checked={selected}
+                  disabled={confirming}
+                  onChange={() => { setPicked(id); setConfirming(false); }}
+                />
+                <span>{t.label}</span>
+              </label>
+            );
+          })}
+        </div>
+        <p className="muted pre-line team-note">
+          {'メールまたはLINEで案内されたチームを選んでください。\n分からない場合は登録せず、研究担当者へご連絡ください。'}
+        </p>
+      </Card>
+      {!confirming ? (
+        <button
+          type="button"
+          className="primary"
+          disabled={!pickedTeam}
+          onClick={() => setConfirming(true)}
+        >このチームで登録する</button>
+      ) : (
+        <Card className="confirm-box" aria-live="polite">
+          <p className="pre-line">
+            <strong>{`${pickedTeam.label}で登録します。\n登録後は自分で変更できません。`}</strong>
+          </p>
+          <div className="confirm-actions">
+            <button type="button" className="primary" onClick={() => onConfirm(picked)}>確定して次へ</button>
+            <button type="button" className="secondary" onClick={() => setConfirming(false)}>選び直す</button>
+          </div>
+        </Card>
+      )}
     </div>
   );
 }
@@ -1202,7 +1319,7 @@ function Plan({ profile, records, save, saving, back }) {
   );
 }
 
-function PublicExcuse({ draft, publish }) {
+function PublicExcuse({ draft, publish, sharing, error }) {
   const intention = draft.dailyIntentionText || draft.goalText || draft.intention || '今日の作戦';
   const excuse = draft.predictedExcuse || draft.excuse || '';
   const step = draft.firstStepText || draft.step || '';
@@ -1217,8 +1334,9 @@ function PublicExcuse({ draft, publish }) {
         <h2>匿名で共有する？（任意）</h2>
         <p className="muted">参加者に匿名で表示されます。個人が分かる内容が含まれていないか確認してください。</p>
       </Card>
-      <button className="primary" onClick={() => publish(true)}>匿名で共有する</button>
-      <button className="secondary" onClick={() => publish(false)}>共有しない</button>
+      {error && <p className="field-error pre-line" role="alert">{error}</p>}
+      <button type="button" className="primary" disabled={sharing} onClick={() => publish(true)}>{sharing ? '共有しています...' : '匿名で共有する'}</button>
+      <button type="button" className="secondary" disabled={sharing} onClick={() => publish(false)}>共有しない</button>
     </div>
   );
 }
@@ -1644,8 +1762,7 @@ function Community({ posts, uid, react, hidePost, communityReady }) {
   return (
     <div className="stack">
       <div>
-        <p className="eyebrow">みんなの記録</p>
-        <h1>みんなの言い訳と一歩目</h1>
+        <h1>みんな</h1>
         <p className="muted">みんなが共有した今日の言い訳と一歩です。</p>
       </div>
       {!communityReady

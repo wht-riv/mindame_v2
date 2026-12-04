@@ -29,3 +29,7 @@
 .app-notice{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin:0 0 15px}
 .app-notice p{margin:0;line-height:1.6;min-width:0}
 .notice-close{flex-shrink:0;border:0;background:none;color:#7a4a1e;text-decoration:underline;font-size:13px;cursor:pointer;padding:0}
+.team-note{margin:14px 0 0;font-size:14px}
+.confirm-box{border-color:#648873;background:#f7faf8}
+.confirm-box p{margin:0 0 14px}
+.confirm-actions{display:grid;gap:10px}

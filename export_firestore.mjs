@@ -145,10 +145,10 @@ async function exportRecords() {
       const row = {
         participantCode: rec.participantCode || partData.participantCode || '',
         uid: rec.ownerUid || uid,
-        // 研究条件は participantsV4 を正とし、未設定（旧データ・パイロット追加前）は空欄
-        studyPhase: partData.studyPhase || rec.studyPhase || '',
-        cohortId: partData.cohortId || rec.cohortId || '',
-        communityId: partData.communityId || rec.communityId || '',
+        // 研究条件は participantsV4 を正とし、未設定（旧データ）は X チームとして扱う
+        studyPhase: partData.studyPhase || rec.studyPhase || 'pilot',
+        cohortId: partData.cohortId || rec.cohortId || 'seminar_pilot',
+        communityId: partData.communityId || rec.communityId || 'community_x',
         appVersion: rec.appVersion || partData.appVersion || '',
         recordDate: rec.recordDate || '',
         lifeDayStart: rec.lifeDayStart ? formatTimestamp(rec.lifeDayStart) : (rec.recordDate || ''),
@@ -222,14 +222,14 @@ async function exportPosts() {
     const postId = postDoc.id;
     const post = postDoc.data();
     const reactionsSnap = await postDoc.ref.collection('reactions').get();
-    // communityId 等のない旧投稿は空欄（Console で pilot 等を追記すれば反映される）
+    // communityId 等のない旧投稿は X チームとして扱う
     const base = {
       postId,
       ownerUid: post.ownerUid || '',
       participantCode: post.participantCode || '',
-      studyPhase: post.studyPhase || '',
-      cohortId: post.cohortId || '',
-      communityId: post.communityId || '',
+      studyPhase: post.studyPhase || 'pilot',
+      cohortId: post.cohortId || 'seminar_pilot',
+      communityId: post.communityId || 'community_x',
       dailyIntentionText: post.dailyIntentionText || post.goalText || '',
       goalText: post.goalText || '',
       excuseText: post.excuseText || '',

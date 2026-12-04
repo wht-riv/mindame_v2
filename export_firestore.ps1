@@ -280,6 +280,9 @@ Write-Host "Found $($partDocs.Count) participants."
 $recordHeaders = @(
     'participantCode',
     'uid',
+    'studyPhase',
+    'cohortId',
+    'communityId',
     'appVersion',
     'recordDate',
     'lifeDayStart',
@@ -310,11 +313,20 @@ $recordHeaders = @(
 
 $recordRows = @()
 
+$partMetaByUid = @{}
 foreach ($pDoc in $partDocs) {
     $uid = $pDoc.name.Split('/')[-1]
     $pFields = $pDoc.fields
     $pCode = Get-FsField $pFields 'participantCode'
     $pVer = Get-FsField $pFields 'appVersion'
+    $pStudyPhase = Get-FsField $pFields 'studyPhase'
+    $pCohortId = Get-FsField $pFields 'cohortId'
+    $pCommunityId = Get-FsField $pFields 'communityId'
+    $partMetaByUid[$uid] = @{
+        studyPhase = if ($pStudyPhase) { $pStudyPhase } else { 'pilot' }
+        cohortId = if ($pCohortId) { $pCohortId } else { 'seminar_pilot' }
+        communityId = if ($pCommunityId) { $pCommunityId } else { 'community_x' }
+    }
 
     # Fetch records subcollection
     $pRecordList = @()
@@ -336,6 +348,15 @@ foreach ($pDoc in $partDocs) {
 
                     $appVer = Get-FsField $rFields 'appVersion'
                     if (-not $appVer) { $appVer = $pVer }
+
+                    $studyPhase = if ($pStudyPhase) { $pStudyPhase } else { Get-FsField $rFields 'studyPhase' }
+                    if (-not $studyPhase) { $studyPhase = 'pilot' }
+
+                    $cohortId = if ($pCohortId) { $pCohortId } else { Get-FsField $rFields 'cohortId' }
+                    if (-not $cohortId) { $cohortId = 'seminar_pilot' }
+
+                    $communityId = if ($pCommunityId) { $pCommunityId } else { Get-FsField $rFields 'communityId' }
+                    if (-not $communityId) { $communityId = 'community_x' }
 
                     $recordDate = Get-FsField $rFields 'recordDate'
 
@@ -375,6 +396,9 @@ foreach ($pDoc in $partDocs) {
                     $pRecordList += [PSCustomObject][ordered]@{
                         participantCode = $participantCode
                         uid = $uidVal
+                        studyPhase = $studyPhase
+                        cohortId = $cohortId
+                        communityId = $communityId
                         appVersion = $appVer
                         recordDate = $recordDate
                         lifeDayStart = $lifeDayStart
@@ -450,6 +474,10 @@ Write-Host "Found $($postDocs.Count) public posts."
 $postHeaders = @(
     'postId',
     'ownerUid',
+    'participantCode',
+    'studyPhase',
+    'cohortId',
+    'communityId',
     'dailyIntentionText',
     'goalText',
     'excuseText',
@@ -491,10 +519,24 @@ foreach ($pDoc in $postDocs) {
     $isVisible = if ($isVisibleVal -ne "") { $isVisibleVal.ToLower() } else { "true" }
     $createdAt = Format-JstDate (Get-FsField $pFields 'createdAt')
 
+    $postOwnerUid = Get-FsField $pFields 'ownerUid'
+    $ownerMeta = if ($postOwnerUid -and $partMetaByUid.ContainsKey($postOwnerUid)) { $partMetaByUid[$postOwnerUid] } else { $null }
+    $postParticipantCode = Get-FsField $pFields 'participantCode'
+    $postStudyPhase = Get-FsField $pFields 'studyPhase'
+    if (-not $postStudyPhase) { $postStudyPhase = if ($ownerMeta) { $ownerMeta.studyPhase } else { 'pilot' } }
+    $postCohortId = Get-FsField $pFields 'cohortId'
+    if (-not $postCohortId) { $postCohortId = if ($ownerMeta) { $ownerMeta.cohortId } else { 'seminar_pilot' } }
+    $postCommunityId = Get-FsField $pFields 'communityId'
+    if (-not $postCommunityId) { $postCommunityId = if ($ownerMeta) { $ownerMeta.communityId } else { 'community_x' } }
+
     if ($reactDocs.Count -eq 0) {
         $postRows += [PSCustomObject][ordered]@{
             postId = $postId
-            ownerUid = Get-FsField $pFields 'ownerUid'
+            ownerUid = $postOwnerUid
+            participantCode = $postParticipantCode
+            studyPhase = $postStudyPhase
+            cohortId = $postCohortId
+            communityId = $postCommunityId
             dailyIntentionText = $dailyIntentionText
             goalText = $goalText
             excuseText = $excuseText
@@ -513,7 +555,11 @@ foreach ($pDoc in $postDocs) {
             if (-not $updatedAt) { $updatedAt = Format-JstDate (Get-FsField $rFields 'createdAt') }
             $postRows += [PSCustomObject][ordered]@{
                 postId = $postId
-                ownerUid = Get-FsField $pFields 'ownerUid'
+                ownerUid = $postOwnerUid
+                participantCode = $postParticipantCode
+                studyPhase = $postStudyPhase
+                cohortId = $postCohortId
+                communityId = $postCommunityId
                 dailyIntentionText = $dailyIntentionText
                 goalText = $goalText
                 excuseText = $excuseText
