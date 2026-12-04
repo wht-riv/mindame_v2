@@ -1349,8 +1349,8 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
         <h2>振り返り</h2>
         {pending ? (
           <>
-            <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{intentionOf(pending)}</b></p>
-            <p className="pair"><span>できそうだと考えた一歩</span><b>{pending.firstStepText}</b></p>
+            <p className="pair"><span>やりたい</span><b>{intentionOf(pending)}</b></p>
+            <p className="pair"><span>一歩目</span><b>{pending.firstStepText}</b></p>
             {pendingLocked
               ? <p className="muted">振り返りは翌朝4:00からできます。</p>
               : <button className="primary" onClick={() => review()}>振り返る</button>}
@@ -1361,7 +1361,7 @@ function Home({ pending, latestReviewed, pendingLocked, current, planBlocked, re
               <strong>前回の振り返り</strong>
               <span className={`result-badge ${getReviewBadgeClass(latestReviewed)}`}>{getReviewLabel(latestReviewed)}</span>
             </div>
-            <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{intentionOf(latestReviewed)}</b></p>
+            <p className="pair"><span>やりたい</span><b>{intentionOf(latestReviewed)}</b></p>
             {latestMemo && (
               <p className="pair"><span>メモ</span><b>{latestMemo}</b></p>
             )}
@@ -1633,9 +1633,9 @@ function Review({ item, profile, save, saving, back }) {
       <button type="button" className="back" onClick={back}>← ホームへ</button>
       <h1>振り返り</h1>
       <Card>
-        <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{intentionOf(item)}</b></p>
-        <p className="pair"><span>予測した言い訳</span><b>{item.predictedExcuse}</b></p>
-        <p className="pair"><span>できそうだと考えた一歩</span><b>{item.firstStepText}</b></p>
+        <p className="pair"><span>やりたい</span><b>{intentionOf(item)}</b></p>
+        <p className="pair"><span>言い訳</span><b>{item.predictedExcuse}</b></p>
+        <p className="pair"><span>一歩目</span><b>{item.firstStepText}</b></p>
       </Card>
       <Card>
         <h2 id="review-status-heading">前回『できたらいいな』と思ったことに対して、何か取り組めましたか？</h2>
@@ -1843,9 +1843,9 @@ function RecordHistoryList({ records, editReview }) {
               <strong>{r.recordDate || '記録'}</strong>
               <span className={`result-badge ${getReviewBadgeClass(r)}`}>{getReviewLabel(r)}</span>
             </div>
-            <p className="pair"><span>今日、できたらいいなと思ったこと</span><b>{intentionOf(r)}</b></p>
-            <p className="pair"><span>予測した言い訳</span><b>{r.predictedExcuse || '—'}</b></p>
-            <p className="pair"><span>できそうだと考えた一歩</span><b>{r.firstStepText || '—'}</b></p>
+            <p className="pair"><span>やりたい</span><b>{intentionOf(r)}</b></p>
+            <p className="pair"><span>言い訳</span><b>{r.predictedExcuse || '—'}</b></p>
+            <p className="pair"><span>一歩</span><b>{r.firstStepText || '—'}</b></p>
             {memo && (
               <p className="pair"><span>メモ</span><b>{memo}</b></p>
             )}
