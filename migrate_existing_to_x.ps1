@@ -182,9 +182,11 @@ function Get-AllDocuments($baseApi, $collectionName, $headers) {
     return $docs
 }
 
-function Migrate-Collection($baseApi, $collectionName, $headers, [bool]$applyChanges) {
+function Invoke-MigrateCollection($baseApi, $collectionName, $headers, [bool]$applyChanges) {
     $docs = Get-AllDocuments $baseApi $collectionName $headers
     $targets = @()
+    $isParticipant = ($collectionName -eq "participantsV4")
+
     foreach ($d in $docs) {
         $cid = Get-FsString $d.fields "communityId"
         if ([string]::IsNullOrWhiteSpace($cid)) {
@@ -205,16 +207,21 @@ function Migrate-Collection($baseApi, $collectionName, $headers, [bool]$applyCha
 
     Write-Host "[$collectionName] total=$($docs.Count), target(missing communityId)=$($targets.Count)"
     foreach ($t in $targets) {
-        Write-Host "  - $collectionName/$($t.Id) -> communityId=$($t.CommunityId), studyPhase=$($t.StudyPhase), cohortId=$($t.CohortId)"
+        $extraPreview = if ($isParticipant) { ", updatedAt=<nowUtc>" } else { "" }
+        Write-Host "  - $collectionName/$($t.Id) -> communityId=$($t.CommunityId), studyPhase=$($t.StudyPhase), cohortId=$($t.CohortId)$extraPreview"
         if ($applyChanges) {
-            $patchUrl = "https://firestore.googleapis.com/v1/$($t.Name)?updateMask.fieldPaths=communityId&updateMask.fieldPaths=studyPhase&updateMask.fieldPaths=cohortId"
-            $payload = @{
-                fields = @{
-                    communityId = @{ stringValue = $t.CommunityId }
-                    studyPhase = @{ stringValue = $t.StudyPhase }
-                    cohortId = @{ stringValue = $t.CohortId }
-                }
-            } | ConvertTo-Json -Depth 4 -Compress
+            $mask = "updateMask.fieldPaths=communityId&updateMask.fieldPaths=studyPhase&updateMask.fieldPaths=cohortId"
+            $fieldsObj = @{
+                communityId = @{ stringValue = $t.CommunityId }
+                studyPhase = @{ stringValue = $t.StudyPhase }
+                cohortId = @{ stringValue = $t.CohortId }
+            }
+            if ($isParticipant) {
+                $mask += "&updateMask.fieldPaths=updatedAt"
+                $fieldsObj.updatedAt = @{ timestampValue = ([DateTimeOffset]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")) }
+            }
+            $patchUrl = "https://firestore.googleapis.com/v1/$($t.Name)?$mask"
+            $payload = @{ fields = $fieldsObj } | ConvertTo-Json -Depth 4 -Compress
             Invoke-RestMethod -Uri $patchUrl -Method Patch -Headers $headers -ContentType "application/json; charset=utf-8" -Body $payload | Out-Null
         }
     }
@@ -222,21 +229,22 @@ function Migrate-Collection($baseApi, $collectionName, $headers, [bool]$applyCha
 }
 
 if (-not (Test-Path "serviceAccountKey.json")) {
-    Write-Error "serviceAccountKey.json が見つかりません。"
+    Write-Error "serviceAccountKey.json not found."
     exit 1
 }
 
 if ($Apply) {
-    Write-Host "MODE: APPLY (Firestoreを更新します)"
+    Write-Host "MODE: APPLY (updating Firestore)"
 } else {
-    Write-Host "MODE: DRY-RUN (確認のみ。更新するには -Apply を付けて実行してください)"
+    Write-Host "MODE: DRY-RUN (read-only preview; pass -Apply to update Firestore)"
 }
+Write-Host "NOTE: Run export_firestore.ps1 or npm run export before applying migration."
 
 $sa = Get-Content serviceAccountKey.json -Raw | ConvertFrom-Json
 $token = Get-AccessToken $sa
 $headers = @{ Authorization = "Bearer $token" }
 $baseApi = "https://firestore.googleapis.com/v1/projects/$($sa.project_id)/databases/(default)/documents"
 
-$partCount = Migrate-Collection $baseApi "participantsV4" $headers $Apply.IsPresent
-$postCount = Migrate-Collection $baseApi "publicPostsV4" $headers $Apply.IsPresent
-Write-Host "Done. participantsV4=$partCount, publicPostsV4=$postCount, applied=$($Apply.IsPresent)"
+$partCount = Invoke-MigrateCollection $baseApi "participantsV4" $headers $Apply.IsPresent
+$postCount = Invoke-MigrateCollection $baseApi "publicPostsV4" $headers $Apply.IsPresent
+Write-Host ("Done. participantsV4=" + $partCount + ", publicPostsV4=" + $postCount + ", applied=" + $Apply.IsPresent)

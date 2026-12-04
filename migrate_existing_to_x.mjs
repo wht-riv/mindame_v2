@@ -32,12 +32,16 @@ function hasCommunityId(data) {
   return typeof data?.communityId === 'string' && data.communityId.trim().length > 0;
 }
 
-function buildPatch(data) {
-  return {
+function buildPatch(collectionName, data, forApply) {
+  const patch = {
     communityId: X_DEFAULTS.communityId,
     studyPhase: (typeof data?.studyPhase === 'string' && data.studyPhase.trim()) ? data.studyPhase.trim() : X_DEFAULTS.studyPhase,
     cohortId: (typeof data?.cohortId === 'string' && data.cohortId.trim()) ? data.cohortId.trim() : X_DEFAULTS.cohortId
   };
+  if (collectionName === 'participantsV4') {
+    patch.updatedAt = forApply ? admin.firestore.FieldValue.serverTimestamp() : '<serverTimestamp>';
+  }
+  return patch;
 }
 
 async function migrateCollection(collectionName) {
@@ -47,13 +51,18 @@ async function migrateCollection(collectionName) {
   for (const docSnap of snap.docs) {
     const data = docSnap.data();
     if (!hasCommunityId(data)) {
-      targets.push({ ref: docSnap.ref, id: docSnap.id, patch: buildPatch(data) });
+      targets.push({
+        ref: docSnap.ref,
+        id: docSnap.id,
+        preview: buildPatch(collectionName, data, false),
+        patch: buildPatch(collectionName, data, true)
+      });
     }
   }
 
   console.log(`[${collectionName}] total=${snap.size}, target(missing communityId)=${targets.length}`);
   for (const item of targets) {
-    console.log(`  - ${collectionName}/${item.id} -> ${JSON.stringify(item.patch)}`);
+    console.log(`  - ${collectionName}/${item.id} -> ${JSON.stringify(item.preview)}`);
   }
 
   if (!apply || targets.length === 0) {
@@ -76,6 +85,7 @@ async function migrateCollection(collectionName) {
 
 async function main() {
   console.log(apply ? 'MODE: APPLY (Firestoreを更新します)' : 'MODE: DRY-RUN (確認のみ。更新するには --apply を付けて実行してください)');
+  console.log('NOTE: 移行前に npm run export または export_firestore.ps1 でバックアップを取得することを推奨します。');
   const partCount = await migrateCollection('participantsV4');
   const postCount = await migrateCollection('publicPostsV4');
   console.log(`Done. participantsV4=${partCount}, publicPostsV4=${postCount}, applied=${apply}`);

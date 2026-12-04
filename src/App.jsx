@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocs, limit, orderBy, query, serverTimestamp, setDoc, Timestamp, updateDoc, where } from 'firebase/firestore';
 import { db, firebaseReady, ensureAnonymousUser } from './firebase.js';
 
-const APP_VERSION = '6.2.0';
+const APP_VERSION = '6.2.1';
 
 const EXCUSES = [
   'どこから手をつけるか分からない',
@@ -117,24 +117,84 @@ const TEAM_CONFIGS = {
 const SELECTABLE_TEAM_IDS = ['community_a', 'community_b'];
 const VALID_COMMUNITY_IDS = ['community_a', 'community_b', 'community_x'];
 
+function normalizeCommunityProfile(profile) {
+  const validIds = [
+    'community_a',
+    'community_b',
+    'community_x'
+  ];
+
+  if (validIds.includes(profile?.communityId)) {
+    return {
+      ...profile,
+      communityId: profile.communityId,
+      studyPhase:
+        profile.studyPhase ||
+        (profile.communityId === 'community_x'
+          ? 'pilot'
+          : 'main'),
+      cohortId:
+        profile.cohortId ||
+        (profile.communityId === 'community_a'
+          ? 'club_existing'
+          : profile.communityId === 'community_b'
+            ? 'class_new'
+            : 'seminar_pilot')
+    };
+  }
+
+  // communityIdのない既存利用者はX扱い
+  return {
+    ...profile,
+    communityId: 'community_x',
+    studyPhase: 'pilot',
+    cohortId: 'seminar_pilot'
+  };
+}
+
+function hasInvalidCommunityId(rawProfile) {
+  if (!rawProfile || typeof rawProfile !== 'object') return false;
+  const cid = rawProfile.communityId;
+  if (cid === undefined || cid === null || cid === '') return false;
+  return !VALID_COMMUNITY_IDS.includes(cid);
+}
+
 function getEffectiveTeam(profile) {
-  if (!profile || typeof profile !== 'object') {
+  if (!profile || typeof profile !== 'object' || hasInvalidCommunityId(profile)) {
     return { communityId: null, studyPhase: null, cohortId: null, isValid: false };
   }
-  const effectiveCommunityId = profile.communityId || 'community_x';
-  const effectiveStudyPhase = profile.studyPhase || 'pilot';
-  const effectiveCohortId = profile.cohortId || 'seminar_pilot';
-  const expected = TEAM_CONFIGS[effectiveCommunityId];
+  const normalized = normalizeCommunityProfile(profile);
+  const expected = TEAM_CONFIGS[normalized.communityId];
   const isValid = !!expected
-    && VALID_COMMUNITY_IDS.includes(effectiveCommunityId)
-    && effectiveStudyPhase === expected.studyPhase
-    && effectiveCohortId === expected.cohortId;
+    && VALID_COMMUNITY_IDS.includes(normalized.communityId)
+    && normalized.studyPhase === expected.studyPhase
+    && normalized.cohortId === expected.cohortId;
   return {
-    communityId: effectiveCommunityId,
-    studyPhase: effectiveStudyPhase,
-    cohortId: effectiveCohortId,
+    communityId: normalized.communityId,
+    studyPhase: normalized.studyPhase,
+    cohortId: normalized.cohortId,
     isValid
   };
+}
+
+function classifyFirebaseError(error, actionLabel = '処理') {
+  const code = String(error?.code || '');
+  const message = String(error?.message || '');
+  if (code === 'invalid-profile') {
+    return 'プロフィール情報（チーム設定）が一致しません。研究担当者へご連絡ください。';
+  }
+  if (code === 'permission-denied' || code.endsWith('/permission-denied')) {
+    return `権限エラーのため${actionLabel}できませんでした（permission-denied）。`;
+  }
+  if (
+    code === 'failed-precondition'
+    || code.endsWith('/failed-precondition')
+    || /requires an index/i.test(message)
+  ) {
+    return `インデックス未作成のため${actionLabel}できませんでした（failed-precondition）。管理者にインデックス作成をご依頼ください。`;
+  }
+  const codeText = code ? `（${code}）` : '';
+  return `通信エラーのため${actionLabel}できませんでした${codeText}。通信状況を確認してもう一度お試しください。`;
 }
 
 // 分析用に records / events / publicPostsV4 へ複製する研究条件（既存プロフィールは X チーム互換）
@@ -317,12 +377,14 @@ export default function App() {
   const [entryError, setEntryError] = useState('');
   const [notice, setNotice] = useState('');
   const [profile, setProfile] = useState(null);
+  const [profileInvalid, setProfileInvalid] = useState(false);
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [sharing, setSharing] = useState(false);
   const [shareError, setShareError] = useState('');
+  const [communityError, setCommunityError] = useState('');
   const [records, setRecords] = useState([]);
   const [posts, setPosts] = useState([]);
   const [tab, setTab] = useState('home');
@@ -401,7 +463,11 @@ export default function App() {
     try {
       const pr = doc(db, 'participantsV4', uid), ps = await getDoc(pr);
       const data = ps.exists() ? ps.data() : null;
+      let nextProfile = null;
+      let nextInvalid = false;
       if (data) {
+        nextInvalid = hasInvalidCommunityId(data);
+        nextProfile = nextInvalid ? data : normalizeCommunityProfile(data);
         const savedCode = typeof data.participantCode === 'string' ? data.participantCode.trim() : '';
         const localCode = (localStorage.getItem(SK) || '').trim().toUpperCase();
         if (savedCode) {
@@ -413,14 +479,23 @@ export default function App() {
         const rs = await getDocs(collection(pr, 'records'));
         setRecords(rs.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (b.recordDate || '').localeCompare(a.recordDate || '')));
       }
-      setProfile(data);
+      setProfileInvalid(nextInvalid);
+      setProfile(nextProfile);
       setLoadFailed(false);
       setProfileLoaded(true);
     } catch (e) {
+      console.error('profile-load-failed', {
+        code: e?.code,
+        message: e?.message,
+        stack: e?.stack,
+        communityId: profile?.communityId,
+        studyPhase: profile?.studyPhase,
+        cohortId: profile?.cohortId
+      });
       logError('read', 'loadAll', e);
       // 読み込み失敗時に新規登録画面へ進むと既存プロフィールを上書きしうるため、再読み込みを促す
       if (!profileLoaded) setLoadFailed(true);
-      msg('読み込めませんでした。');
+      msg(classifyFirebaseError(e, '読み込み'));
     }
     setLoading(false);
   }
@@ -480,10 +555,18 @@ export default function App() {
       localStorage.setItem(SK, c);
       setCode(c);
       setSelectedTeam('');
-      setProfile(base);
+      setProfileInvalid(false);
+      setProfile(normalizeCommunityProfile(base));
     } catch (e) {
+      console.error('profile-update-failed', {
+        operation: 'onboard',
+        code: e?.code,
+        message: e?.message,
+        stack: e?.stack,
+        communityId: selectedTeam || null
+      });
       logError('write', 'onboard', e);
-      msg('保存できませんでした。');
+      msg(classifyFirebaseError(e, '登録'));
     }
   }
 
@@ -500,8 +583,17 @@ export default function App() {
       await updateDoc(doc(db, 'participantsV4', uid), { ...updates, updatedAt: serverTimestamp() });
       setProfile(p => ({ ...p, ...updates }));
     } catch (e) {
+      console.error('profile-update-failed', {
+        operation: 'savePrefs',
+        code: e?.code,
+        message: e?.message,
+        stack: e?.stack,
+        communityId: profile?.communityId,
+        studyPhase: profile?.studyPhase,
+        cohortId: profile?.cohortId
+      });
       logError('write', 'savePrefs', e);
-      msg('保存できませんでした。');
+      msg(classifyFirebaseError(e, '保存'));
     }
   }
 
@@ -596,8 +688,17 @@ export default function App() {
       setFlow('publish');
       msg('今日の作戦を記録しました。');
     } catch (e) {
+      console.error('profile-update-failed', {
+        operation: 'savePlan',
+        code: e?.code,
+        message: e?.message,
+        stack: e?.stack,
+        communityId: profile?.communityId,
+        studyPhase: profile?.studyPhase,
+        cohortId: profile?.cohortId
+      });
       logError('write', 'savePlan', e);
-      msg('記録できませんでした。');
+      msg(classifyFirebaseError(e, '記録'));
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -613,25 +714,50 @@ export default function App() {
       return;
     }
     if (!shareDraft || sharing) return;
-    // communityId 等はフォームやURLからではなく、保存済みプロフィールからのみ取得する
-    const team = getEffectiveTeam(profile);
-    if (!team.isValid) {
-      setShareError(MSG_NO_COMMUNITY);
-      msg(MSG_NO_COMMUNITY);
+
+    const normalized = profile && !profileInvalid && !hasInvalidCommunityId(profile)
+      ? normalizeCommunityProfile(profile)
+      : null;
+    const team = getEffectiveTeam(normalized);
+    const textIntention = (shareDraft.dailyIntentionText ?? shareDraft.intention ?? '').trim();
+    const textExcuse = (shareDraft.predictedExcuse ?? shareDraft.excuse ?? '').trim();
+    const textStep = (shareDraft.firstStepText ?? shareDraft.step ?? '').trim();
+
+    if (
+      !uid
+      || !profile
+      || !normalized
+      || !team.isValid
+      || !VALID_COMMUNITY_IDS.includes(normalized.communityId)
+      || !normalized.studyPhase
+      || !normalized.cohortId
+      || !textIntention
+      || !textExcuse
+      || !textStep
+    ) {
+      const invalidErr = { code: 'invalid-profile', message: 'Profile or post payload validation failed' };
+      console.error('community-share-failed', {
+        code: invalidErr.code,
+        message: invalidErr.message,
+        communityId: profile?.communityId,
+        studyPhase: profile?.studyPhase,
+        cohortId: profile?.cohortId
+      });
+      const uiMsg = classifyFirebaseError(invalidErr, '共有');
+      setShareError(uiMsg);
+      msg(uiMsg);
       return;
     }
+
     setSharing(true);
     setShareError('');
     try {
-      const textIntention = (shareDraft.dailyIntentionText ?? shareDraft.intention ?? '').trim();
-      const textExcuse = (shareDraft.predictedExcuse ?? shareDraft.excuse ?? '').trim();
-      const textStep = (shareDraft.firstStepText ?? shareDraft.step ?? '').trim();
       const ref = await addDoc(collection(db, 'publicPostsV4'), {
         ownerUid: uid,
-        participantCode: (profile && profile.participantCode) || code,
-        communityId: team.communityId,
-        studyPhase: team.studyPhase,
-        cohortId: team.cohortId,
+        participantCode: normalized.participantCode || code,
+        communityId: normalized.communityId,
+        studyPhase: normalized.studyPhase,
+        cohortId: normalized.cohortId,
         dailyIntentionText: textIntention,
         goalText: textIntention,
         predictedExcuse: textExcuse,
@@ -642,16 +768,29 @@ export default function App() {
         createdAt: serverTimestamp(),
         hiddenAt: null
       });
+      console.info('community-share-succeeded', {
+        postId: ref.id,
+        communityId: normalized.communityId,
+        studyPhase: normalized.studyPhase,
+        cohortId: normalized.cohortId
+      });
       logEvent('post_shared', { recordId: shareDraft.recordId, postId: ref.id });
+      await loadCommunity(normalized);
       setShareDraft(null);
       setFlow(null);
       setTab('home');
       msg('匿名で共有しました。');
     } catch (e) {
-      console.error('publishExcuse Firebase error:', e?.code, e?.message, e);
+      console.error('community-share-failed', {
+        code: e?.code,
+        message: e?.message,
+        stack: e?.stack,
+        communityId: normalized.communityId,
+        studyPhase: normalized.studyPhase,
+        cohortId: normalized.cohortId
+      });
       logError('share', 'publishExcuse', e);
-      const errCode = (e && e.code) ? `（${e.code}）` : '';
-      const shortErr = `共有できませんでした${errCode}。通信状況を確認してもう一度お試しください。`;
+      const shortErr = classifyFirebaseError(e, '共有');
       setShareError(shortErr);
       msg(shortErr);
     } finally {
@@ -762,6 +901,15 @@ export default function App() {
           await updateDoc(doc(db, 'participantsV4', uid), { customExcuses: xs, updatedAt: serverTimestamp() });
           setProfile(p => ({ ...p, customExcuses: xs }));
         } catch (e) {
+          console.error('profile-update-failed', {
+            operation: 'addActualToLibrary',
+            code: e?.code,
+            message: e?.message,
+            stack: e?.stack,
+            communityId: profile?.communityId,
+            studyPhase: profile?.studyPhase,
+            cohortId: profile?.cohortId
+          });
           logError('write', 'addActualToLibrary', e);
         }
       }
@@ -783,40 +931,76 @@ export default function App() {
     }
   }
 
-  async function loadCommunity() {
-    // 有効なチーム情報がないプロフィールでは、全件取得を行わず空のままにする
-    const team = getEffectiveTeam(profile);
-    if (!team.isValid) { setPosts([]); return; }
+  async function loadCommunity(targetProfile = profile) {
+    // 有効なチーム情報がないプロフィールでは、全件取得を行わず不整合エラーを明示する
+    const isInvalid = !targetProfile || profileInvalid || hasInvalidCommunityId(targetProfile);
+    const normalized = !isInvalid ? normalizeCommunityProfile(targetProfile) : null;
+    const team = getEffectiveTeam(normalized);
+    if (!team.isValid) {
+      setPosts([]);
+      const invalidErr = { code: 'invalid-profile', message: 'Invalid community profile' };
+      console.error('community-load-failed', {
+        code: invalidErr.code,
+        message: invalidErr.message,
+        communityId: targetProfile?.communityId,
+        studyPhase: targetProfile?.studyPhase,
+        cohortId: targetProfile?.cohortId
+      });
+      setCommunityError(classifyFirebaseError(invalidErr, '読み込み'));
+      return;
+    }
+    setCommunityError('');
     try {
       // 同じ communityId の公開投稿だけを Firestore クエリで取得する（A/B/X を完全分離）
       const snap = await getDocs(query(
         collection(db, 'publicPostsV4'),
-        where('communityId', '==', team.communityId),
+        where('communityId', '==', normalized.communityId),
         where('isVisible', '==', true),
         orderBy('createdAt', 'desc'),
         limit(50)
       ));
       const all = snap.docs.map(x => ({ id: x.id, ...x.data() }));
       await Promise.all(all.map(async p => {
-        const reactions = await getDocs(collection(db, 'publicPostsV4', p.id, 'reactions'));
         const counts = { wakaru: 0, sankou: 0, dekisou: 0 };
         let myReaction = null;
-        reactions.docs.forEach(x => {
-          const d = x.data();
-          const type = normalizeReactionType(d.type); // 旧seedはdekisouとして扱う
-          if (type && counts[type] !== undefined) counts[type]++;
-          if ((x.id === uid || d.ownerUid === uid) && type && counts[type] !== undefined) myReaction = type;
-        });
+        try {
+          const reactions = await getDocs(collection(db, 'publicPostsV4', p.id, 'reactions'));
+          reactions.docs.forEach(x => {
+            const d = x.data();
+            const type = normalizeReactionType(d.type); // 旧seedはdekisouとして扱う
+            if (type && counts[type] !== undefined) counts[type]++;
+            if ((x.id === uid || d.ownerUid === uid) && type && counts[type] !== undefined) myReaction = type;
+          });
+        } catch (reactErr) {
+          console.error('community-reactions-load-failed', {
+            postId: p.id,
+            code: reactErr?.code,
+            message: reactErr?.message,
+            stack: reactErr?.stack,
+            communityId: normalized.communityId,
+            studyPhase: normalized.studyPhase,
+            cohortId: normalized.cohortId
+          });
+          logError('read', 'loadReactions', reactErr);
+        }
         p.counts = counts;
         p.myReaction = myReaction;
       }));
       setPosts(all.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)));
       logEvent('community_view', { once: true });
     } catch (e) {
-      console.error('loadCommunity Firebase error:', e?.code, e?.message, e);
+      console.error('community-load-failed', {
+        code: e?.code,
+        message: e?.message,
+        stack: e?.stack,
+        communityId: normalized.communityId,
+        studyPhase: normalized.studyPhase,
+        cohortId: normalized.cohortId
+      });
       logError('read', 'loadCommunity', e);
-      const errCode = (e && e.code) ? `（${e.code}）` : '';
-      msg(`読み込めませんでした${errCode}。`);
+      const shortErr = classifyFirebaseError(e, '読み込み');
+      setCommunityError(shortErr);
+      msg(shortErr);
     }
   }
 
@@ -828,7 +1012,7 @@ export default function App() {
     // 同じチームの投稿にだけリアクションできる（Security Rules でも遮断）
     const team = getEffectiveTeam(profile);
     const postCommunityId = post.communityId || 'community_x';
-    if (!team.isValid || postCommunityId !== team.communityId) return;
+    if (!team.isValid || profileInvalid || postCommunityId !== team.communityId) return;
 
     const prevMyReaction = post.myReaction;
     const prevCounts = { ...(post.counts || { wakaru: 0, sankou: 0, dekisou: 0 }) };
@@ -852,10 +1036,18 @@ export default function App() {
       }
       logEvent(isSame ? 'reaction_removed' : prevMyReaction ? 'reaction_changed' : 'reaction_added', { postId: post.id, reactionType: reactionId });
     } catch (err) {
-      console.error('Reaction error:', err.code, err.message);
+      console.error('community-reaction-failed', {
+        postId: post.id,
+        code: err?.code,
+        message: err?.message,
+        stack: err?.stack,
+        communityId: profile?.communityId,
+        studyPhase: profile?.studyPhase,
+        cohortId: profile?.cohortId
+      });
       logError('reaction', 'react', err);
       setPosts(list => list.map(p => p.id === post.id ? { ...p, counts: prevCounts, myReaction: prevMyReaction } : p));
-      msg('リアクションを保存できませんでした。');
+      msg(classifyFirebaseError(err, 'リアクションの保存'));
     }
   }
 
@@ -900,7 +1092,17 @@ export default function App() {
       <div className="page">
         {tab === 'home' && <Home pending={pending} latestReviewed={latestReviewed} pendingLocked={pendingLocked} current={current} planBlocked={planBlocked} review={openReview} plan={openPlan} />}
         {tab === 'excuses' && <MyRecords records={records} profile={profile} editReview={openReview} />}
-        {tab === 'community' && <Community posts={posts} uid={uid} react={react} hidePost={hidePost} communityReady={effectiveTeam.isValid} />}
+        {tab === 'community' && (
+          <Community
+            posts={posts}
+            uid={uid}
+            react={react}
+            hidePost={hidePost}
+            communityReady={effectiveTeam.isValid && !profileInvalid}
+            error={communityError}
+            retry={() => loadCommunity()}
+          />
+        )}
       </div>
       <Nav tab={tab} setTab={setTab} />
     </Shell>
@@ -1758,14 +1960,19 @@ function StepList({ records }) {
   );
 }
 
-function Community({ posts, uid, react, hidePost, communityReady }) {
+function Community({ posts, uid, react, hidePost, communityReady, error, retry }) {
   return (
     <div className="stack">
       <div>
         <h1>みんな</h1>
         <p className="muted">みんなが共有した今日の言い訳と一歩です。</p>
       </div>
-      {!communityReady
+      {error ? (
+        <Card>
+          <p className="field-error pre-line" role="alert">{error}</p>
+          {retry && <button type="button" className="secondary" onClick={retry}>再読み込み</button>}
+        </Card>
+      ) : !communityReady
         ? <Card><p className="muted pre-line">{MSG_NO_COMMUNITY}</p></Card>
         : posts.length === 0
           ? <Card><p className="muted">まだ共有された作戦はありません。</p></Card>

@@ -7,34 +7,24 @@ service cloud.firestore {
     function optShort(data, field, max) { return !(field in data) || shortText(data[field], max); }
 
     // ---- チーム分離（A=community_a / B=community_b / X=community_x）----
-    function hasMyProfile() {
+    function profileExists() {
       return signedIn()
         && exists(/databases/$(database)/documents/participantsV4/$(request.auth.uid));
     }
-    function myProfileData() {
-      return get(/databases/$(database)/documents/participantsV4/$(request.auth.uid)).data;
+    function myProfile() {
+      return get(/databases/$(database)/documents/participantsV4/$(request.auth.uid));
     }
-    // communityId / studyPhase / cohortId が欠落している既存データは X チームとして扱う
-    function effectiveCommunityId(d) {
+    function validCommunity(value) {
+      return value == 'community_a'
+        || value == 'community_b'
+        || value == 'community_x';
+    }
+    // communityId が欠落している既存プロフィールは X チームとして扱う
+    function myCommunityId() {
+      let d = myProfile().data;
       return ('communityId' in d && d.communityId is string && d.communityId.size() > 0)
         ? d.communityId
         : 'community_x';
-    }
-    function effectiveStudyPhase(d) {
-      return ('studyPhase' in d && d.studyPhase is string && d.studyPhase.size() > 0)
-        ? d.studyPhase
-        : 'pilot';
-    }
-    function effectiveCohortId(d) {
-      return ('cohortId' in d && d.cohortId is string && d.cohortId.size() > 0)
-        ? d.cohortId
-        : 'seminar_pilot';
-    }
-    function validCommunityId(id) {
-      return id in ['community_a', 'community_b', 'community_x'];
-    }
-    function myCommunityId() {
-      return effectiveCommunityId(myProfileData());
     }
     // 新規登録では参加番号の形式に依存せず、A/B の正しい組み合わせのみ許可（X チームは既存参加者専用）
     function validNewTeamAssignment(data) {
@@ -57,23 +47,13 @@ service cloud.firestore {
       return !request.resource.data.diff(resource.data).affectedKeys()
         .hasAny(['participantCode', 'communityId', 'cohortId', 'studyPhase']);
     }
-    function validPostCreate(data) {
-      let d = myProfileData();
-      return validCommunityId(effectiveCommunityId(d))
-        && data.ownerUid == request.auth.uid
-        && data.isVisible == true
-        && data.communityId == effectiveCommunityId(d)
-        && data.studyPhase == effectiveStudyPhase(d)
-        && data.cohortId == effectiveCohortId(d)
-        && (!('participantCode' in d) || data.participantCode == d.participantCode);
-    }
     function sameCommunityPost(postId) {
       let post = get(/databases/$(database)/documents/publicPostsV4/$(postId)).data;
-      return hasMyProfile()
+      return profileExists()
         && exists(/databases/$(database)/documents/publicPostsV4/$(postId))
         && post.isVisible == true
-        && validCommunityId(myCommunityId())
-        && effectiveCommunityId(post) == myCommunityId();
+        && validCommunity(myCommunityId())
+        && post.communityId == myCommunityId();
     }
 
     function validActionStatus(data) {
@@ -177,16 +157,15 @@ service cloud.firestore {
 
     match /publicPostsV4/{postId} {
       // 同じコミュニティの公開投稿のみ閲覧可（A/B/X それぞれ自分の communityId のみ）
-      allow get: if hasMyProfile()
+      allow get, list: if profileExists()
         && resource.data.isVisible == true
-        && validCommunityId(myCommunityId())
-        && effectiveCommunityId(resource.data) == myCommunityId();
-      allow list: if hasMyProfile()
-        && resource.data.isVisible == true
-        && validCommunityId(myCommunityId())
+        && validCommunity(myCommunityId())
         && resource.data.communityId == myCommunityId();
-      allow create: if hasMyProfile()
-        && validPostCreate(request.resource.data)
+      allow create: if profileExists()
+        && request.resource.data.ownerUid == request.auth.uid
+        && validCommunity(request.resource.data.communityId)
+        && request.resource.data.communityId == myCommunityId()
+        && request.resource.data.isVisible == true
         && shortText(request.resource.data.excuseText, 100)
         && shortText(request.resource.data.firstStepText, 100)
         && optShort(request.resource.data, 'dailyIntentionText', 80)
@@ -198,10 +177,11 @@ service cloud.firestore {
         && !('selfBlameAfterNotStarted' in request.resource.data)
         && !('actualExcuse' in request.resource.data)
         && !('reviewedAt' in request.resource.data);
-      // 投稿者本人の共有取消（isVisible / hiddenAt）のみ。ownerUid・チーム情報は変更不可
+      // 投稿者本人の共有取消（isVisible / hiddenAt）のみ。ownerUid・communityId は変更不可
       allow update: if signedIn()
         && resource.data.ownerUid == request.auth.uid
         && request.resource.data.ownerUid == resource.data.ownerUid
+        && (!('communityId' in resource.data) || request.resource.data.communityId == resource.data.communityId)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isVisible', 'hiddenAt']);
       allow delete: if false;
 
