@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocs, limit, query, serverTimestamp, setDoc, Timestamp, updateDoc, where } from 'firebase/firestore';
+import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocs, limit, orderBy, query, serverTimestamp, setDoc, Timestamp, updateDoc, where } from 'firebase/firestore';
 import { db, firebaseReady, ensureAnonymousUser } from './firebase.js';
 
 const APP_VERSION = '6.1.0';
@@ -91,7 +91,47 @@ const REACTIONS = [
 
 const LIMITS = { intention: 80, excuse: 60, step: 80, memo: 200 };
 const SK = 'mindameParticipantCodeV53';
-const clean = v => v.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 20);
+
+// ---- 参加コード → 研究条件（参加者向けUIには一切表示しない）----
+function getCommunityFromCode(rawCode) {
+  const code = String(rawCode || '')
+    .trim()
+    .toUpperCase();
+
+  if (/^A-\d{2}$/.test(code)) {
+    return {
+      participantCode: code,
+      cohortId: 'club_existing',
+      communityId: 'community_a',
+      studyPhase: 'main'
+    };
+  }
+
+  if (/^B-\d{2}$/.test(code)) {
+    return {
+      participantCode: code,
+      cohortId: 'class_new',
+      communityId: 'community_b',
+      studyPhase: 'main'
+    };
+  }
+
+  return null;
+}
+
+const MAIN_COMMUNITY_IDS = ['community_a', 'community_b'];
+// 本実験の「みんな」を利用できるプロフィールか（パイロット・旧データは false）
+const hasValidCommunity = p => !!p && p.studyPhase === 'main' && MAIN_COMMUNITY_IDS.includes(p.communityId);
+// 分析用に records / events / publicPostsV4 へ複製する研究条件（未設定の旧プロフィールは null）
+const cohortFieldsOf = p => ({
+  studyPhase: (p && typeof p.studyPhase === 'string') ? p.studyPhase : null,
+  cohortId: (p && typeof p.cohortId === 'string') ? p.cohortId : null,
+  communityId: (p && typeof p.communityId === 'string') ? p.communityId : null
+});
+
+const MSG_INVALID_CODE = '参加番号を確認してください。\n案内された番号を半角で入力してください。';
+const MSG_CODE_LOCKED = '登録済みの参加番号は変更できません。\n変更が必要な場合は研究担当者へご連絡ください。';
+const MSG_NO_COMMUNITY = 'コミュニティ情報を確認できませんでした。\n研究担当者へご連絡ください。';
 const uniq = xs => xs.filter((x, i, a) => x && a.indexOf(x) === i);
 
 // URL ?demo=1 でデモモード初期値を決定
@@ -255,7 +295,11 @@ export default function App() {
   const [uid, setUid] = useState('');
   const [code, setCode] = useState(localStorage.getItem(SK) || '');
   const [codeIn, setCodeIn] = useState('');
+  const [entryError, setEntryError] = useState('');
+  const [notice, setNotice] = useState('');
   const [profile, setProfile] = useState(null);
+  const [profileLoaded, setProfileLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [records, setRecords] = useState([]);
@@ -296,6 +340,7 @@ export default function App() {
       const recordDate = getLifeDate();
       const data = {
         participantCode: code,
+        ...cohortFieldsOf(profile),
         eventType,
         recordId: extra.recordId || null,
         postId: extra.postId || null,
@@ -324,42 +369,81 @@ export default function App() {
       .then(u => { setUid(u.uid); setReady(true) })
       .catch(e => { console.error('Auth error:', e && e.code); setAuthFailed(true) });
   }, []);
-  useEffect(() => { if (ready && uid && code) loadAll() }, [ready, uid, code]);
-  useEffect(() => { const f = () => { if (uid && code && !flow) loadAll() }; document.addEventListener('visibilitychange', f); return () => document.removeEventListener('visibilitychange', f) }, [uid, code, flow]);
+  // 既存プロフィールを参加番号より先に確認する（保存済みの参加番号・研究条件を常に優先）
+  useEffect(() => { if (ready && uid) loadAll() }, [ready, uid]);
+  useEffect(() => { const f = () => { if (uid && profile && !flow) loadAll() }; document.addEventListener('visibilitychange', f); return () => document.removeEventListener('visibilitychange', f) }, [uid, !!profile, flow]);
   useEffect(() => { if (profile && uid && code) logEvent('app_opened', { once: true }) }, [!!profile, uid, code]);
 
   async function loadAll() {
     setLoading(true);
     try {
       const pr = doc(db, 'participantsV4', uid), ps = await getDoc(pr);
-      setProfile(ps.exists() ? ps.data() : null);
-      if (ps.exists()) {
+      const data = ps.exists() ? ps.data() : null;
+      if (data) {
+        const savedCode = typeof data.participantCode === 'string' ? data.participantCode.trim() : '';
+        const localCode = (localStorage.getItem(SK) || '').trim().toUpperCase();
+        if (savedCode) {
+          // localStorage の参加番号が書き換えられていても、登録済みの参加番号を使い続ける
+          if (localCode && localCode !== savedCode.toUpperCase()) setNotice(MSG_CODE_LOCKED);
+          localStorage.setItem(SK, savedCode);
+          setCode(savedCode);
+        }
         const rs = await getDocs(collection(pr, 'records'));
         setRecords(rs.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (b.recordDate || '').localeCompare(a.recordDate || '')));
       }
+      setProfile(data);
+      setLoadFailed(false);
+      setProfileLoaded(true);
     } catch (e) {
       logError('read', 'loadAll', e);
+      // 読み込み失敗時に新規登録画面へ進むと既存プロフィールを上書きしうるため、再読み込みを促す
+      if (!profileLoaded) setLoadFailed(true);
       msg('読み込めませんでした。');
     }
     setLoading(false);
   }
 
-  function enter() { const c = clean(codeIn); if (c.length < 3) return msg('参加コードを確認してください。'); localStorage.setItem(SK, c); setCode(c) }
+  function enter() {
+    if (profile) { setEntryError(MSG_CODE_LOCKED); return; }
+    const assigned = getCommunityFromCode(codeIn);
+    if (!assigned) { setEntryError(MSG_INVALID_CODE); return; }
+    setEntryError('');
+    localStorage.setItem(SK, assigned.participantCode);
+    setCode(assigned.participantCode);
+  }
 
   async function onboard(v) {
     try {
+      const assigned = getCommunityFromCode(code);
+      if (!assigned) {
+        localStorage.removeItem(SK);
+        setCode('');
+        setEntryError(MSG_INVALID_CODE);
+        return;
+      }
+      const ref = doc(db, 'participantsV4', uid);
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        // 既存プロフィールは上書きしない（参加番号・研究条件の変更防止）
+        setNotice(MSG_CODE_LOCKED);
+        await loadAll();
+        return;
+      }
       const intentions = cleanList(v.intentions);
       const excuses = cleanList(v.excuses);
       const base = {
         ownerUid: uid,
-        participantCode: code,
+        participantCode: assigned.participantCode,
+        studyPhase: assigned.studyPhase,
+        cohortId: assigned.cohortId,
+        communityId: assigned.communityId,
         customExcuses: excuses,
         preferredDailyIntentions: intentions,
         preferredExcuses: excuses,
         savedFirstSteps: [],
         appVersion: APP_VERSION
       };
-      await setDoc(doc(db, 'participantsV4', uid), { ...base, consentedAt: serverTimestamp(), createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+      await setDoc(ref, { ...base, consentedAt: serverTimestamp(), createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
       setProfile(base);
     } catch (e) {
       logError('write', 'onboard', e);
@@ -424,6 +508,7 @@ export default function App() {
       const d = {
         ownerUid: uid,
         participantCode: code,
+        ...cohortFieldsOf(profile),
         appVersion: APP_VERSION,
         recordDate: lifeDate,
         lifeDayStart: Timestamp.fromDate(getLifeDayStart(now)),
@@ -485,24 +570,32 @@ export default function App() {
   async function publishExcuse(share) {
     try {
       if (share && shareDraft) {
-        const textIntention = (shareDraft.dailyIntentionText ?? shareDraft.intention ?? '').trim();
-        const textExcuse = (shareDraft.predictedExcuse ?? shareDraft.excuse ?? '').trim();
-        const textStep = (shareDraft.firstStepText ?? shareDraft.step ?? '').trim();
-        const ref = await addDoc(collection(db, 'publicPostsV4'), {
-          ownerUid: uid,
-          participantCode: code,
-          dailyIntentionText: textIntention,
-          goalText: textIntention,
-          predictedExcuse: textExcuse,
-          excuseText: textExcuse,
-          firstStepText: textStep,
-          isVisible: true,
-          appVersion: APP_VERSION,
-          createdAt: serverTimestamp(),
-          hiddenAt: null
-        });
-        logEvent('post_shared', { recordId: shareDraft.recordId, postId: ref.id });
-        msg('匿名で共有しました。');
+        // communityId 等はフォームやURLからではなく、保存済みプロフィールからのみ取得する
+        if (!hasValidCommunity(profile)) {
+          msg(MSG_NO_COMMUNITY);
+        } else {
+          const textIntention = (shareDraft.dailyIntentionText ?? shareDraft.intention ?? '').trim();
+          const textExcuse = (shareDraft.predictedExcuse ?? shareDraft.excuse ?? '').trim();
+          const textStep = (shareDraft.firstStepText ?? shareDraft.step ?? '').trim();
+          const ref = await addDoc(collection(db, 'publicPostsV4'), {
+            ownerUid: uid,
+            participantCode: profile.participantCode,
+            studyPhase: profile.studyPhase,
+            cohortId: profile.cohortId,
+            communityId: profile.communityId,
+            dailyIntentionText: textIntention,
+            goalText: textIntention,
+            predictedExcuse: textExcuse,
+            excuseText: textExcuse,
+            firstStepText: textStep,
+            isVisible: true,
+            appVersion: APP_VERSION,
+            createdAt: serverTimestamp(),
+            hiddenAt: null
+          });
+          logEvent('post_shared', { recordId: shareDraft.recordId, postId: ref.id });
+          msg('匿名で共有しました。');
+        }
       }
     } catch (e) {
       logError('share', 'publishExcuse', e);
@@ -636,8 +729,18 @@ export default function App() {
   }
 
   async function loadCommunity() {
+    // 有効なコミュニティがないプロフィールでは、全件取得を行わず空のままにする
+    if (!hasValidCommunity(profile)) { setPosts([]); return; }
     try {
-      const snap = await getDocs(query(collection(db, 'publicPostsV4'), where('isVisible', '==', true), limit(50)));
+      // 同じ communityId の本実験投稿だけを Firestore クエリで取得する（ブラウザ側での絞り込みはしない）
+      const snap = await getDocs(query(
+        collection(db, 'publicPostsV4'),
+        where('communityId', '==', profile.communityId),
+        where('studyPhase', '==', 'main'),
+        where('isVisible', '==', true),
+        orderBy('createdAt', 'desc'),
+        limit(50)
+      ));
       const all = snap.docs.map(x => ({ id: x.id, ...x.data() }));
       await Promise.all(all.map(async p => {
         const reactions = await getDocs(collection(db, 'publicPostsV4', p.id, 'reactions'));
@@ -660,11 +763,13 @@ export default function App() {
     }
   }
 
-  useEffect(() => { if (tab === 'community' && uid && code) loadCommunity() }, [tab, uid, code]);
+  useEffect(() => { if (tab === 'community' && uid && profile) loadCommunity() }, [tab, uid, profile && profile.communityId, profile && profile.studyPhase]);
 
   async function react(post, reactionId) {
     if (!uid) { msg('認証が確認できませんでした。'); return; }
     if (!REACTIONS.some(r => r.id === reactionId)) return;
+    // 同じコミュニティの本実験投稿にだけリアクションできる（Security Rules でも遮断）
+    if (!hasValidCommunity(profile) || post.communityId !== profile.communityId || post.studyPhase !== 'main') return;
 
     const prevMyReaction = post.myReaction;
     const prevCounts = { ...(post.counts || { wakaru: 0, sankou: 0, dekisou: 0 }) };
@@ -707,14 +812,20 @@ export default function App() {
     }
   }
 
-  const shell = (children, extra = {}) => <Shell demoMode={demoMode} toggleDemo={toggleDemo} toast={toast} {...extra}>{children}</Shell>;
+  const shell = (children, extra = {}) => <Shell demoMode={demoMode} toggleDemo={toggleDemo} toast={toast} notice={notice} closeNotice={() => setNotice('')} {...extra}>{children}</Shell>;
 
   if (!firebaseReady) return shell(<Card><h1>Firebase設定を確認してください</h1></Card>);
   if (authFailed) return shell(<Card><h1>接続できませんでした</h1><p className="muted">時間をおいて再読み込みしてください。</p></Card>);
   if (!ready) return shell(<Loading />);
-  if (!code) return shell(<Entry value={codeIn} setValue={setCodeIn} enter={enter} />);
-  if (loading) return shell(<Loading />);
-  if (!profile) return shell(<Onboard submit={onboard} />);
+  if (loadFailed) return shell(<Card><h1>読み込めませんでした</h1><p className="muted">通信状況を確認して、もう一度お試しください。</p><button className="primary" onClick={() => loadAll()}>再読み込み</button></Card>);
+  if (!profileLoaded || loading) return shell(<Loading />);
+  if (!profile) {
+    // 新規登録前のみ参加番号を受け付ける。形式外の番号は登録に進ませない
+    if (!code || !getCommunityFromCode(code)) {
+      return shell(<Entry value={codeIn} setValue={v => { setCodeIn(v); if (entryError) setEntryError(''); }} enter={enter} error={entryError} />);
+    }
+    return shell(<Onboard submit={onboard} />);
+  }
   if (needsPrefs(profile)) return shell(<PreferenceSetup profile={profile} submit={savePrefs} />);
   const activeReviewItem = reviewTarget
     ? (records.find(r => r.id === reviewTarget.id) || reviewTarget)
@@ -723,18 +834,18 @@ export default function App() {
   if (flow === 'publish' && shareDraft) return shell(<PublicExcuse draft={shareDraft} publish={publishExcuse} />);
   if (flow === 'review' && activeReviewItem) return shell(<Review item={activeReviewItem} profile={profile} save={saveReview} saving={saving} back={() => { setReviewTarget(null); setFlow(null); }} />);
   return (
-    <Shell demoMode={demoMode} toggleDemo={toggleDemo} profile={profile} toast={toast}>
+    <Shell demoMode={demoMode} toggleDemo={toggleDemo} profile={profile} toast={toast} notice={notice} closeNotice={() => setNotice('')}>
       <div className="page">
         {tab === 'home' && <Home pending={pending} latestReviewed={latestReviewed} pendingLocked={pendingLocked} current={current} planBlocked={planBlocked} review={openReview} plan={openPlan} />}
         {tab === 'excuses' && <MyRecords records={records} profile={profile} editReview={openReview} />}
-        {tab === 'community' && <Community posts={posts} uid={uid} react={react} hidePost={hidePost} />}
+        {tab === 'community' && <Community posts={posts} uid={uid} react={react} hidePost={hidePost} communityReady={hasValidCommunity(profile)} />}
       </div>
       <Nav tab={tab} setTab={setTab} />
     </Shell>
   );
 }
 
-function Shell({ children, demoMode, toggleDemo, toast }) {
+function Shell({ children, demoMode, toggleDemo, toast, notice, closeNotice }) {
   return (
     <div className="shell">
       <header>
@@ -743,8 +854,14 @@ function Shell({ children, demoMode, toggleDemo, toast }) {
           {demoMode ? <span className="demo-badge">DEMO</span> : <span className="demo-off">●</span>}
         </button>
       </header>
+      {notice && (
+        <div className="notice app-notice" role="alert">
+          <p className="pre-line">{notice}</p>
+          {closeNotice && <button type="button" className="notice-close" onClick={closeNotice}>閉じる</button>}
+        </div>
+      )}
       <main>{children}</main>
-      {toast && <div className="toast">{toast}</div>}
+      {toast && <div className="toast pre-line">{toast}</div>}
     </div>
   );
 }
@@ -752,12 +869,13 @@ function Shell({ children, demoMode, toggleDemo, toast }) {
 function Card({ children, className = '' }) { return <section className={'card ' + className}>{children}</section> }
 function Loading() { return <div className="center"><div className="loader" /><p>記録を確認しています</p></div> }
 
-function Entry({ value, setValue, enter }) {
+function Entry({ value, setValue, enter, error }) {
   return (
     <div className="entry">
       <p className="eyebrow">今日の言い訳と一歩</p>
       <h1>みんだめ</h1>
-      <label>参加番号<input value={value} onChange={e => setValue(e.target.value)} placeholder="例：MD-001" /></label>
+      <label>参加番号<input value={value} onChange={e => setValue(e.target.value)} placeholder="案内された参加番号" autoCapitalize="characters" autoComplete="off" inputMode="text" aria-invalid={!!error} aria-describedby={error ? 'entry-error' : undefined} /></label>
+      {error && <p id="entry-error" className="field-error pre-line" role="alert">{error}</p>}
       <button className="primary" onClick={enter}>はじめる</button>
       <small>本名や学籍番号は入力しないでください。</small>
     </div>
@@ -888,7 +1006,7 @@ function TripleCard({ intention, excuse, step, badge = null }) {
         {badge}
       </div>
       <p className="minimal-plan-sentence">
-        「{excuseText}」時でも、<br />
+        「{excuseText}」な時でも、<br />
         <strong>{stepText}</strong>ならできるかも。
       </p>
     </div>
@@ -1522,7 +1640,7 @@ function StepList({ records }) {
   );
 }
 
-function Community({ posts, uid, react, hidePost }) {
+function Community({ posts, uid, react, hidePost, communityReady }) {
   return (
     <div className="stack">
       <div>
@@ -1530,9 +1648,11 @@ function Community({ posts, uid, react, hidePost }) {
         <h1>みんなの言い訳と一歩目</h1>
         <p className="muted">みんなが共有した今日の言い訳と一歩です。</p>
       </div>
-      {posts.length === 0
-        ? <Card><p className="muted">まだ共有された記録がありません。</p></Card>
-        : posts.map(p => <Post key={p.id} post={p} uid={uid} react={react} hidePost={hidePost} />)
+      {!communityReady
+        ? <Card><p className="muted pre-line">{MSG_NO_COMMUNITY}</p></Card>
+        : posts.length === 0
+          ? <Card><p className="muted">まだ共有された作戦はありません。</p></Card>
+          : posts.map(p => <Post key={p.id} post={p} uid={uid} react={react} hidePost={hidePost} />)
       }
     </div>
   );
@@ -1540,7 +1660,7 @@ function Community({ posts, uid, react, hidePost }) {
 
 function Post({ post, uid, react, hidePost }) {
   const title = intentionOf(post);
-  const excuse = (post.predictedExcuse || post.excuseText || '').trim();
+  const excuse = (post.excuseText || post.predictedExcuse || '').trim();
   const step = (post.firstStepText || '').trim() || '一歩は未登録';
   const isMine = post.ownerUid === uid;
   return (

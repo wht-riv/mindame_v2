@@ -78,7 +78,7 @@ function lifeDateOf(date) {
 }
 
 function nextDay(ymd) {
-  const d = new Date(${ymd}T12:00:00+09:00);
+  const d = new Date(`${ymd}T12:00:00+09:00`);
   return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tokyo' }).format(new Date(d.getTime() + 24 * 60 * 60 * 1000));
 }
 
@@ -101,6 +101,9 @@ async function exportRecords() {
   const headers = [
     'participantCode',
     'uid',
+    'studyPhase',
+    'cohortId',
+    'communityId',
     'appVersion',
     'recordDate',
     'lifeDayStart',
@@ -111,6 +114,8 @@ async function exportRecords() {
     'excuseSource',
     'firstStepText',
     'stepSource',
+    'actionStatus',
+    'startMethod',
     'outcomeStatus',
     'outcomeNormalized',
     'predictionMatched',
@@ -140,6 +145,10 @@ async function exportRecords() {
       const row = {
         participantCode: rec.participantCode || partData.participantCode || '',
         uid: rec.ownerUid || uid,
+        // 研究条件は participantsV4 を正とし、未設定（旧データ・パイロット追加前）は空欄
+        studyPhase: partData.studyPhase || rec.studyPhase || '',
+        cohortId: partData.cohortId || rec.cohortId || '',
+        communityId: partData.communityId || rec.communityId || '',
         appVersion: rec.appVersion || partData.appVersion || '',
         recordDate: rec.recordDate || '',
         lifeDayStart: rec.lifeDayStart ? formatTimestamp(rec.lifeDayStart) : (rec.recordDate || ''),
@@ -150,6 +159,8 @@ async function exportRecords() {
         excuseSource: rec.excuseSource || '',
         firstStepText: rec.firstStepText || '',
         stepSource: rec.stepSource || '',
+        actionStatus: rec.actionStatus || '',
+        startMethod: rec.startMethod || '',
         outcomeStatus: rec.outcomeStatus || '',
         outcomeNormalized: normalizeOutcome(rec.outcomeStatus),
         predictionMatched: rec.predictionMatched || '',
@@ -192,6 +203,10 @@ async function exportPosts() {
   const headers = [
     'postId',
     'ownerUid',
+    'participantCode',
+    'studyPhase',
+    'cohortId',
+    'communityId',
     'dailyIntentionText',
     'goalText',
     'excuseText',
@@ -207,33 +222,29 @@ async function exportPosts() {
     const postId = postDoc.id;
     const post = postDoc.data();
     const reactionsSnap = await postDoc.ref.collection('reactions').get();
+    // communityId 等のない旧投稿は空欄（Console で pilot 等を追記すれば反映される）
+    const base = {
+      postId,
+      ownerUid: post.ownerUid || '',
+      participantCode: post.participantCode || '',
+      studyPhase: post.studyPhase || '',
+      cohortId: post.cohortId || '',
+      communityId: post.communityId || '',
+      dailyIntentionText: post.dailyIntentionText || post.goalText || '',
+      goalText: post.goalText || '',
+      excuseText: post.excuseText || '',
+      firstStepText: post.firstStepText || '',
+      isVisible: post.isVisible !== undefined ? post.isVisible : true,
+      createdAt: formatTimestamp(post.createdAt)
+    };
 
     if (reactionsSnap.empty) {
-      rows.push({
-        postId,
-        ownerUid: post.ownerUid || '',
-        dailyIntentionText: post.dailyIntentionText || post.goalText || '',
-        goalText: post.goalText || '',
-        excuseText: post.excuseText || '',
-        firstStepText: post.firstStepText || '',
-        isVisible: post.isVisible !== undefined ? post.isVisible : true,
-        createdAt: formatTimestamp(post.createdAt),
-        reactionUid: '',
-        reactionType: '',
-        reactionUpdatedAt: ''
-      });
+      rows.push({ ...base, reactionUid: '', reactionType: '', reactionUpdatedAt: '' });
     } else {
       for (const reactDoc of reactionsSnap.docs) {
         const react = reactDoc.data();
         rows.push({
-          postId,
-          ownerUid: post.ownerUid || '',
-          dailyIntentionText: post.dailyIntentionText || post.goalText || '',
-        goalText: post.goalText || '',
-          excuseText: post.excuseText || '',
-          firstStepText: post.firstStepText || '',
-          isVisible: post.isVisible !== undefined ? post.isVisible : true,
-          createdAt: formatTimestamp(post.createdAt),
+          ...base,
           reactionUid: reactDoc.id,
           reactionType: react.type || '',
           reactionUpdatedAt: formatTimestamp(react.updatedAt || react.createdAt)

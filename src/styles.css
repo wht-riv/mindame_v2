@@ -24,3 +24,8 @@
 .post-actions{margin-top:10px;text-align:left}
 .post-hide{padding:0;font-size:12px;cursor:pointer}
 @media(max-width:360px){.shell{padding-left:12px;padding-right:12px}.card{padding:16px}.minimal-plan-title{font-size:18px}.minimal-plan-sentence{font-size:14.5px}.minimal-reacts .seed-button{padding:6px 9px;font-size:12px}}
+.pre-line{white-space:pre-line;overflow-wrap:anywhere}
+.toast.pre-line{max-width:calc(100% - 32px);text-align:center;border-radius:16px}
+.app-notice{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin:0 0 15px}
+.app-notice p{margin:0;line-height:1.6;min-width:0}
+.notice-close{flex-shrink:0;border:0;background:none;color:#7a4a1e;text-decoration:underline;font-size:13px;cursor:pointer;padding:0}
