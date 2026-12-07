@@ -118,6 +118,21 @@ service cloud.firestore {
         && validReviewTimestamps(data);
     }
 
+    function validShareFields(data) {
+      return (
+        !('shareStatus' in data)
+        || data.shareStatus in ['pending', 'shared', 'skipped']
+      ) && (
+        !('sharedPostId' in data)
+        || data.sharedPostId == null
+        || (data.sharedPostId is string && data.sharedPostId.size() <= 128)
+      ) && (
+        !('shareDecidedAt' in data)
+        || data.shareDecidedAt == null
+        || data.shareDecidedAt is timestamp
+      );
+    }
+
     match /participantsV4/{uid} {
       allow get: if mine(uid);
       // 新規登録は A / B チームの正しい組み合わせのみ許可（X チームは作成不可）
@@ -138,11 +153,13 @@ service cloud.firestore {
           && shortText(request.resource.data.predictedExcuse, 100)
           && shortText(request.resource.data.firstStepText, 100)
           && optShort(request.resource.data, 'dailyIntentionText', 80)
-          && validReview(request.resource.data);
+          && validReview(request.resource.data)
+          && validShareFields(request.resource.data);
         allow update: if mine(uid)
           && (!('ownerUid' in resource.data) || resource.data.ownerUid == uid)
           && request.resource.data.ownerUid == uid
-          && validReview(request.resource.data);
+          && validReview(request.resource.data)
+          && validShareFields(request.resource.data);
         allow delete: if false;
       }
 
@@ -156,8 +173,14 @@ service cloud.firestore {
     }
 
     match /publicPostsV4/{postId} {
-      // 同じコミュニティの公開投稿のみ閲覧可（A/B/X それぞれ自分の communityId のみ）
-      allow get, list: if profileExists()
+      // 同じコミュニティの公開投稿のみ閲覧可（本人の未作成決定的IDの存在確認のみ get 許可）
+      allow get: if profileExists()
+        && validCommunity(myCommunityId())
+        && (
+          (resource == null && postId.matches('^' + request.auth.uid + '_.*'))
+          || (resource != null && resource.data.isVisible == true && resource.data.communityId == myCommunityId())
+        );
+      allow list: if profileExists()
         && resource.data.isVisible == true
         && validCommunity(myCommunityId())
         && resource.data.communityId == myCommunityId();
@@ -169,6 +192,7 @@ service cloud.firestore {
         && shortText(request.resource.data.excuseText, 100)
         && shortText(request.resource.data.firstStepText, 100)
         && optShort(request.resource.data, 'dailyIntentionText', 80)
+        && optShort(request.resource.data, 'recordId', 80)
         && !('actionStatus' in request.resource.data)
         && !('startMethod' in request.resource.data)
         && !('reviewMemo' in request.resource.data)

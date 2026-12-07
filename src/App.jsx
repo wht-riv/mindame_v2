@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { addDoc, collection, deleteDoc, deleteField, doc, getDoc, getDocs, limit, orderBy, query, serverTimestamp, setDoc, Timestamp, updateDoc, where } from 'firebase/firestore';
 import { db, firebaseReady, ensureAnonymousUser } from './firebase.js';
 
-const APP_VERSION = '6.2.1';
+const APP_VERSION = '6.3.0';
 
 const EXCUSES = [
   'どこから手をつけるか分からない',
@@ -363,11 +363,45 @@ const intentionOf = r => (
 ) || '今日の作戦';
 const normalizeReactionType = t => (t === 'seed' ? 'dekisou' : t);
 
+// ---- 共有確認状態の永続化・互換判定・復元 ----
+const VALID_SHARE_STATUSES = ['pending', 'shared', 'skipped'];
+const makePostId = (ownerUid, recordId) => `${ownerUid}_${recordId}`;
+
+function resolveEffectiveShareStatus(record, currentLifeDate = today()) {
+  if (!record || typeof record !== 'object') return null;
+  if (typeof record.sharedPostId === 'string' && record.sharedPostId.trim()) return 'shared';
+  if (VALID_SHARE_STATUSES.includes(record.shareStatus)) return record.shareStatus;
+  // shareStatus が欠落している既存記録（過去日・修正前データ）は再表示しない
+  if (record.recordDate && currentLifeDate && record.recordDate < currentLifeDate) return 'skipped';
+  return 'skipped';
+}
+
+function buildShareDraftFromRecord(record) {
+  if (!record || !record.id) return null;
+  const dailyIntentionText = (
+    (typeof record.dailyIntentionText === 'string' && record.dailyIntentionText.trim())
+    || (typeof record.goalText === 'string' && record.goalText.trim())
+    || '今日の作戦'
+  );
+  const excuseText = typeof record.predictedExcuse === 'string' ? record.predictedExcuse.trim() : '';
+  const firstStepText = typeof record.firstStepText === 'string' ? record.firstStepText.trim() : '';
+  if (!dailyIntentionText || !excuseText || !firstStepText) return null;
+  return {
+    recordId: record.id,
+    dailyIntentionText,
+    excuseText,
+    firstStepText,
+    sharedPostId: null
+  };
+}
+
 export default function App() {
   const sessionStart = useRef(new Date());
   const reviewOpenedAt = useRef(null);
   const reviewStartSaved = useRef(false);
   const savingRef = useRef(false);
+  const shareBusyRef = useRef(false);
+  const communityReqSeqRef = useRef(0);
   const [ready, setReady] = useState(false);
   const [authFailed, setAuthFailed] = useState(false);
   const [uid, setUid] = useState('');
@@ -380,9 +414,12 @@ export default function App() {
   const [profileInvalid, setProfileInvalid] = useState(false);
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [sharing, setSharing] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(false);
+  const [savingPlan, setSavingPlan] = useState(false);
+  const [savingReview, setSavingReview] = useState(false);
+  const [sharingPost, setSharingPost] = useState(false);
+  const [decidingShare, setDecidingShare] = useState(false);
+  const [loadingCommunity, setLoadingCommunity] = useState(false);
   const [shareError, setShareError] = useState('');
   const [communityError, setCommunityError] = useState('');
   const [records, setRecords] = useState([]);
@@ -454,17 +491,26 @@ export default function App() {
       .catch(e => { console.error('Auth error:', e && e.code); setAuthFailed(true) });
   }, []);
   // 既存プロフィールを参加番号より先に確認する（保存済みの参加番号・研究条件を常に優先）
-  useEffect(() => { if (ready && uid) loadAll() }, [ready, uid]);
-  useEffect(() => { const f = () => { if (uid && profile && !flow) loadAll() }; document.addEventListener('visibilitychange', f); return () => document.removeEventListener('visibilitychange', f) }, [uid, !!profile, flow]);
+  useEffect(() => { if (ready && uid) loadAll({ silent: false, restoreShare: true }) }, [ready, uid]);
+  useEffect(() => {
+    const f = () => {
+      if (document.visibilityState === 'visible' && uid && profile && !flow) {
+        loadAll({ silent: true, restoreShare: true });
+      }
+    };
+    document.addEventListener('visibilitychange', f);
+    return () => document.removeEventListener('visibilitychange', f);
+  }, [uid, !!profile, flow]);
   useEffect(() => { if (profile && uid && code) logEvent('app_opened', { once: true }) }, [!!profile, uid, code]);
 
-  async function loadAll() {
-    setLoading(true);
+  async function loadAll({ silent = false, restoreShare = true } = {}) {
+    if (!silent && !profileLoaded) setInitialLoading(true);
     try {
       const pr = doc(db, 'participantsV4', uid), ps = await getDoc(pr);
       const data = ps.exists() ? ps.data() : null;
       let nextProfile = null;
       let nextInvalid = false;
+      let sortedRecords = [];
       if (data) {
         nextInvalid = hasInvalidCommunityId(data);
         nextProfile = nextInvalid ? data : normalizeCommunityProfile(data);
@@ -477,7 +523,48 @@ export default function App() {
           setCode(savedCode);
         }
         const rs = await getDocs(collection(pr, 'records'));
-        setRecords(rs.docs.map(x => ({ id: x.id, ...x.data() })).sort((a, b) => (b.recordDate || '').localeCompare(a.recordDate || '')));
+        sortedRecords = rs.docs
+          .map(x => ({ id: x.id, ...x.data() }))
+          .sort((a, b) => (b.recordDate || '').localeCompare(a.recordDate || '') || (tsToMs(b.createdAt) || 0) - (tsToMs(a.createdAt) || 0));
+
+        if (restoreShare) {
+          const currentLifeDate = today();
+          const todayRec = sortedRecords.find(r => r.recordDate === currentLifeDate) || null;
+          if (todayRec && resolveEffectiveShareStatus(todayRec, currentLifeDate) === 'pending') {
+            const draft = buildShareDraftFromRecord(todayRec);
+            if (draft) {
+              let alreadySharedPostId = null;
+              try {
+                const candidatePostId = makePostId(uid, todayRec.id);
+                const postSnap = await getDoc(doc(db, 'publicPostsV4', candidatePostId));
+                if (postSnap.exists() && postSnap.data()?.ownerUid === uid) {
+                  alreadySharedPostId = candidatePostId;
+                }
+              } catch (postCheckErr) {
+                console.warn('share-restore-post-check-skipped', postCheckErr?.code || postCheckErr?.message);
+              }
+              if (alreadySharedPostId) {
+                sortedRecords = sortedRecords.map(r => (
+                  r.id === todayRec.id
+                    ? { ...r, shareStatus: 'shared', sharedPostId: alreadySharedPostId }
+                    : r
+                ));
+                void updateDoc(doc(db, 'participantsV4', uid, 'records', todayRec.id), {
+                  ownerUid: uid,
+                  shareStatus: 'shared',
+                  sharedPostId: alreadySharedPostId,
+                  shareDecidedAt: serverTimestamp(),
+                  updatedAt: serverTimestamp()
+                }).catch(syncErr => console.warn('share-status-sync-failed', syncErr?.code || syncErr?.message));
+              } else {
+                setShareDraft(draft);
+                setShareError('');
+                setFlow('share-confirm');
+              }
+            }
+          }
+        }
+        setRecords(sortedRecords);
       }
       setProfileInvalid(nextInvalid);
       setProfile(nextProfile);
@@ -496,8 +583,9 @@ export default function App() {
       // 読み込み失敗時に新規登録画面へ進むと既存プロフィールを上書きしうるため、再読み込みを促す
       if (!profileLoaded) setLoadFailed(true);
       msg(classifyFirebaseError(e, '読み込み'));
+    } finally {
+      if (!silent) setInitialLoading(false);
     }
-    setLoading(false);
   }
 
   function enter() {
@@ -611,11 +699,11 @@ export default function App() {
   }
 
   async function savePlan(v) {
-    if (saving || savingRef.current) return;
+    if (savingPlan || savingRef.current) return;
     const intention = (v.intention || '').trim(), excuse = (v.excuse || '').trim(), step = (v.step || '').trim();
     if (!intention || intention.length > LIMITS.intention || !excuse || excuse.length > LIMITS.excuse || !step || step.length > LIMITS.step) return;
     savingRef.current = true;
-    setSaving(true);
+    setSavingPlan(true);
     try {
       const now = new Date();
       const lifeDate = getLifeDate(now);
@@ -624,7 +712,23 @@ export default function App() {
       const ref = doc(db, 'participantsV4', uid, 'records', id);
       if (!demoMode) {
         const existing = await getDoc(ref);
-        if (existing.exists()) { msg('今日の作戦は記録済みです。'); setFlow(null); await loadAll(); return; }
+        if (existing.exists()) {
+          const existingRec = { id: existing.id, ...existing.data() };
+          if (resolveEffectiveShareStatus(existingRec, lifeDate) === 'pending') {
+            const draft = buildShareDraftFromRecord(existingRec);
+            if (draft) {
+              setShareDraft(draft);
+              setShareError('');
+              setFlow('share-confirm');
+              void loadAll({ silent: true, restoreShare: false });
+              return;
+            }
+          }
+          msg('今日の作戦は記録済みです。');
+          setFlow(null);
+          void loadAll({ silent: true, restoreShare: false });
+          return;
+        }
       }
       const okSource = s => (s === 'preset' || s === 'history' ? s : 'custom');
       const dailyIntentionSource = okSource(v.intentionSource);
@@ -646,6 +750,9 @@ export default function App() {
         excuseSource,
         firstStepText: step,
         stepSource,
+        shareStatus: 'pending',
+        sharedPostId: null,
+        shareDecidedAt: null,
         actionStatus: null,
         startMethod: null,
         reviewMemo: null,
@@ -664,6 +771,28 @@ export default function App() {
         updatedAt: serverTimestamp()
       };
       await setDoc(ref, d);
+
+      const savedLocalRecord = {
+        id,
+        ...d,
+        planCompletedAt: Timestamp.now(),
+        createdAt: Timestamp.now(),
+        updatedAt: Timestamp.now()
+      };
+      setRecords(prev => [savedLocalRecord, ...prev.filter(r => r.id !== id)]);
+
+      // 作戦保存成功直後に共有確認画面へ遷移する（loadAll / loadCommunity を待たない）
+      setShareDraft({
+        recordId: id,
+        dailyIntentionText: intention,
+        excuseText: excuse,
+        firstStepText: step,
+        sharedPostId: null
+      });
+      setShareError('');
+      setFlow('share-confirm');
+      msg('今日の作戦を記録しました。');
+
       const prevSavedSteps = cleanList(profile.savedFirstSteps);
       const nextSavedSteps = isExcludedStepCandidate(step)
         ? prevSavedSteps.slice(0, 20)
@@ -674,19 +803,21 @@ export default function App() {
         customExcuses: cleanList([excuse, ...cleanList(profile.customExcuses)]).slice(0, 20),
         savedFirstSteps: nextSavedSteps
       };
-      await updateDoc(doc(db, 'participantsV4', uid), { ...updates, updatedAt: serverTimestamp() });
-      setProfile(p => ({ ...p, ...updates }));
-      logEvent('plan_completed', { recordId: id });
-      await loadAll();
-      setShareDraft({
-        recordId: id,
-        dailyIntentionText: intention,
-        predictedExcuse: excuse,
-        firstStepText: step
-      });
-      setShareError('');
-      setFlow('publish');
-      msg('今日の作戦を記録しました。');
+      setProfile(p => (p ? { ...p, ...updates } : p));
+      void updateDoc(doc(db, 'participantsV4', uid), { ...updates, updatedAt: serverTimestamp() })
+        .catch(prefErr => {
+          console.error('profile-update-failed', {
+            operation: 'savePlanCandidateUpdate',
+            code: prefErr?.code,
+            message: prefErr?.message,
+            stack: prefErr?.stack,
+            communityId: profile?.communityId,
+            studyPhase: profile?.studyPhase,
+            cohortId: profile?.cohortId
+          });
+          logError('write', 'savePlanCandidateUpdate', prefErr);
+        });
+      void logEvent('plan_completed', { recordId: id });
     } catch (e) {
       console.error('profile-update-failed', {
         operation: 'savePlan',
@@ -701,26 +832,61 @@ export default function App() {
       msg(classifyFirebaseError(e, '記録'));
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      setSavingPlan(false);
     }
   }
 
   async function publishExcuse(share) {
+    if (!shareDraft || sharingPost || decidingShare || shareBusyRef.current) return;
+    shareBusyRef.current = true;
+
+    const recordId = shareDraft.recordId;
+    const recordRef = doc(db, 'participantsV4', uid, 'records', recordId);
+
     if (!share) {
+      setDecidingShare(true);
       setShareError('');
-      setShareDraft(null);
-      setFlow(null);
-      setTab('home');
+      try {
+        await updateDoc(recordRef, {
+          ownerUid: uid,
+          shareStatus: 'skipped',
+          sharedPostId: null,
+          shareDecidedAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+        setRecords(prev => prev.map(r => (
+          r.id === recordId
+            ? { ...r, shareStatus: 'skipped', sharedPostId: null, shareDecidedAt: Timestamp.now(), updatedAt: Timestamp.now() }
+            : r
+        )));
+        setShareError('');
+        setShareDraft(null);
+        setFlow(null);
+        setTab('home');
+      } catch (e) {
+        console.error('share-skip-failed', {
+          code: e?.code,
+          message: e?.message,
+          stack: e?.stack,
+          recordId
+        });
+        logError('write', 'skipShare', e);
+        const errMsg = '共有できませんでした。時間をおいて再度お試しください。';
+        setShareError(errMsg);
+        msg(errMsg);
+      } finally {
+        shareBusyRef.current = false;
+        setDecidingShare(false);
+      }
       return;
     }
-    if (!shareDraft || sharing) return;
 
     const normalized = profile && !profileInvalid && !hasInvalidCommunityId(profile)
       ? normalizeCommunityProfile(profile)
       : null;
     const team = getEffectiveTeam(normalized);
     const textIntention = (shareDraft.dailyIntentionText ?? shareDraft.intention ?? '').trim();
-    const textExcuse = (shareDraft.predictedExcuse ?? shareDraft.excuse ?? '').trim();
+    const textExcuse = (shareDraft.excuseText ?? shareDraft.predictedExcuse ?? shareDraft.excuse ?? '').trim();
     const textStep = (shareDraft.firstStepText ?? shareDraft.step ?? '').trim();
 
     if (
@@ -731,6 +897,7 @@ export default function App() {
       || !VALID_COMMUNITY_IDS.includes(normalized.communityId)
       || !normalized.studyPhase
       || !normalized.cohortId
+      || !recordId
       || !textIntention
       || !textExcuse
       || !textStep
@@ -746,55 +913,116 @@ export default function App() {
       const uiMsg = classifyFirebaseError(invalidErr, '共有');
       setShareError(uiMsg);
       msg(uiMsg);
+      shareBusyRef.current = false;
       return;
     }
 
-    setSharing(true);
+    setSharingPost(true);
     setShareError('');
     try {
-      const ref = await addDoc(collection(db, 'publicPostsV4'), {
-        ownerUid: uid,
-        participantCode: normalized.participantCode || code,
-        communityId: normalized.communityId,
-        studyPhase: normalized.studyPhase,
-        cohortId: normalized.cohortId,
-        dailyIntentionText: textIntention,
-        goalText: textIntention,
-        predictedExcuse: textExcuse,
-        excuseText: textExcuse,
-        firstStepText: textStep,
-        isVisible: true,
-        appVersion: APP_VERSION,
-        createdAt: serverTimestamp(),
-        hiddenAt: null
-      });
+      const postId = makePostId(uid, recordId);
+      const postRef = doc(db, 'publicPostsV4', postId);
+
+      // 1. publicPostsV4 へ決定的IDで投稿作成（既に存在すれば重複投稿を作らず records 更新へ進む）
+      let postCreatedOrExists = shareDraft.sharedPostId === postId;
+      if (!postCreatedOrExists) {
+        try {
+          await setDoc(postRef, {
+            ownerUid: uid,
+            recordId,
+            participantCode: normalized.participantCode || code,
+            communityId: normalized.communityId,
+            studyPhase: normalized.studyPhase,
+            cohortId: normalized.cohortId,
+            dailyIntentionText: textIntention,
+            goalText: textIntention,
+            predictedExcuse: textExcuse,
+            excuseText: textExcuse,
+            firstStepText: textStep,
+            isVisible: true,
+            appVersion: APP_VERSION,
+            createdAt: serverTimestamp(),
+            hiddenAt: null
+          }, { merge: false });
+          postCreatedOrExists = true;
+        } catch (postErr) {
+          try {
+            const existingPostSnap = await getDoc(postRef);
+            if (existingPostSnap.exists() && existingPostSnap.data()?.ownerUid === uid) {
+              postCreatedOrExists = true;
+            }
+          } catch (recheckErr) {
+            console.warn('share-post-recheck-failed', recheckErr?.code || recheckErr?.message);
+          }
+          if (!postCreatedOrExists) {
+            console.error('community-share-failed', {
+              code: postErr?.code,
+              message: postErr?.message,
+              stack: postErr?.stack,
+              communityId: normalized.communityId,
+              studyPhase: normalized.studyPhase,
+              cohortId: normalized.cohortId
+            });
+            logError('share', 'publishExcuse', postErr);
+            const shortErr = '共有できませんでした。時間をおいて再度お試しください。';
+            setShareError(shortErr);
+            msg(shortErr);
+            return;
+          }
+        }
+      }
+
+      setShareDraft(prev => (prev ? { ...prev, sharedPostId: postId } : prev));
       console.info('community-share-succeeded', {
-        postId: ref.id,
+        postId,
+        recordId,
         communityId: normalized.communityId,
         studyPhase: normalized.studyPhase,
         cohortId: normalized.cohortId
       });
-      logEvent('post_shared', { recordId: shareDraft.recordId, postId: ref.id });
-      await loadCommunity(normalized);
+
+      // 2. 投稿作成成功後、元の records を shared へ更新
+      try {
+        await updateDoc(recordRef, {
+          ownerUid: uid,
+          shareStatus: 'shared',
+          sharedPostId: postId,
+          shareDecidedAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      } catch (recErr) {
+        console.error('share-status-update-failed', {
+          code: recErr?.code,
+          message: recErr?.message,
+          stack: recErr?.stack,
+          recordId,
+          postId
+        });
+        logError('write', 'publishExcuseRecordStatus', recErr);
+        const retryMsg = '共有できませんでした。時間をおいて再度お試しください。';
+        setShareError(retryMsg);
+        msg(retryMsg);
+        return;
+      }
+
+      setRecords(prev => prev.map(r => (
+        r.id === recordId
+          ? { ...r, shareStatus: 'shared', sharedPostId: postId, shareDecidedAt: Timestamp.now(), updatedAt: Timestamp.now() }
+          : r
+      )));
+      void logEvent('post_shared', { recordId, postId });
+
+      // 3. 共有確認画面を閉じてホームへ戻る（一覧読込みの完了を待たない）
       setShareDraft(null);
       setFlow(null);
       setTab('home');
-      msg('匿名で共有しました。');
-    } catch (e) {
-      console.error('community-share-failed', {
-        code: e?.code,
-        message: e?.message,
-        stack: e?.stack,
-        communityId: normalized.communityId,
-        studyPhase: normalized.studyPhase,
-        cohortId: normalized.cohortId
-      });
-      logError('share', 'publishExcuse', e);
-      const shortErr = classifyFirebaseError(e, '共有');
-      setShareError(shortErr);
-      msg(shortErr);
+      msg('共有しました。');
+
+      // 4. 投稿一覧をバックグラウンドで非同期更新
+      void refreshCommunitySafely(normalized);
     } finally {
-      setSharing(false);
+      shareBusyRef.current = false;
+      setSharingPost(false);
     }
   }
 
@@ -827,7 +1055,7 @@ export default function App() {
 
   async function saveReview(v) {
     const target = reviewTarget || pending;
-    if (saving || savingRef.current || !target || !target.id) return false;
+    if (savingReview || savingRef.current || !target || !target.id) return false;
     if (!uid || (target.ownerUid && target.ownerUid !== uid)) {
       msg('記録を更新する権限がありません。');
       return false;
@@ -843,7 +1071,7 @@ export default function App() {
     if (memoRaw.length > LIMITS.memo) return false;
 
     savingRef.current = true;
-    setSaving(true);
+    setSavingReview(true);
     try {
       const saved = cleanList([...listOf(profile.preferredExcuses), ...listOf(profile.customExcuses)]);
       const reviewMemo = memoRaw ? memoRaw : null;
@@ -914,7 +1142,7 @@ export default function App() {
         }
       }
       logEvent('review_completed', { recordId: target.id });
-      await loadAll();
+      await loadAll({ silent: true, restoreShare: false });
       setReviewTarget(null);
       setFlow(null);
       setTab('home');
@@ -927,11 +1155,21 @@ export default function App() {
       return false;
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      setSavingReview(false);
+    }
+  }
+
+  async function refreshCommunitySafely(targetProfile = profile) {
+    try {
+      await loadCommunity(targetProfile);
+    } catch (e) {
+      console.error('community-refresh-failed', e?.code, e?.message);
     }
   }
 
   async function loadCommunity(targetProfile = profile) {
+    if (import.meta.env.DEV) console.count('loadCommunity called');
+    const reqId = ++communityReqSeqRef.current;
     // 有効なチーム情報がないプロフィールでは、全件取得を行わず不整合エラーを明示する
     const isInvalid = !targetProfile || profileInvalid || hasInvalidCommunityId(targetProfile);
     const normalized = !isInvalid ? normalizeCommunityProfile(targetProfile) : null;
@@ -949,6 +1187,7 @@ export default function App() {
       setCommunityError(classifyFirebaseError(invalidErr, '読み込み'));
       return;
     }
+    setLoadingCommunity(true);
     setCommunityError('');
     try {
       // 同じ communityId の公開投稿だけを Firestore クエリで取得する（A/B/X を完全分離）
@@ -986,9 +1225,11 @@ export default function App() {
         p.counts = counts;
         p.myReaction = myReaction;
       }));
+      if (reqId !== communityReqSeqRef.current) return;
       setPosts(all.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)));
-      logEvent('community_view', { once: true });
+      void logEvent('community_view', { once: true });
     } catch (e) {
+      if (reqId !== communityReqSeqRef.current) return;
       console.error('community-load-failed', {
         code: e?.code,
         message: e?.message,
@@ -1001,10 +1242,16 @@ export default function App() {
       const shortErr = classifyFirebaseError(e, '読み込み');
       setCommunityError(shortErr);
       msg(shortErr);
+    } finally {
+      if (reqId === communityReqSeqRef.current) setLoadingCommunity(false);
     }
   }
 
-  useEffect(() => { if (tab === 'community' && uid && profile) loadCommunity() }, [tab, uid, !!profile, effectiveTeam.communityId]);
+  useEffect(() => {
+    if (tab === 'community' && !flow && uid && profile) {
+      void refreshCommunitySafely(profile);
+    }
+  }, [tab, flow, uid, !!profile, effectiveTeam.communityId]);
 
   async function react(post, reactionId) {
     if (!uid) { msg('認証が確認できませんでした。'); return; }
@@ -1055,8 +1302,8 @@ export default function App() {
     if (post.ownerUid !== uid) return;
     try {
       await updateDoc(doc(db, 'publicPostsV4', post.id), { isVisible: false, hiddenAt: serverTimestamp() });
-      logEvent('post_hidden', { postId: post.id });
-      await loadCommunity();
+      void logEvent('post_hidden', { postId: post.id });
+      void refreshCommunitySafely(profile);
     } catch (e) {
       logError('write', 'hidePost', e);
       msg('取り消せませんでした。');
@@ -1069,7 +1316,7 @@ export default function App() {
   if (authFailed) return shell(<Card><h1>接続できませんでした</h1><p className="muted">時間をおいて再読み込みしてください。</p></Card>);
   if (!ready) return shell(<Loading />);
   if (loadFailed) return shell(<Card><h1>読み込めませんでした</h1><p className="muted">通信状況を確認して、もう一度お試しください。</p><button className="primary" onClick={() => loadAll()}>再読み込み</button></Card>);
-  if (!profileLoaded || loading) return shell(<Loading />);
+  if (!profileLoaded || initialLoading) return shell(<Loading />);
   if (!profile) {
     // 新規登録前：1. 参加番号入力 → 2. チーム選択（A/B） → 3. 最初の設定
     if (!code || cleanCode(code).length < 3) {
@@ -1084,9 +1331,9 @@ export default function App() {
   const activeReviewItem = reviewTarget
     ? (records.find(r => r.id === reviewTarget.id) || reviewTarget)
     : (pending && !pendingLocked ? pending : null);
-  if (flow === 'plan') return shell(<Plan profile={profile} records={records} save={savePlan} saving={saving} back={() => setFlow(null)} />);
-  if (flow === 'publish' && shareDraft) return shell(<PublicExcuse draft={shareDraft} publish={publishExcuse} sharing={sharing} error={shareError} />);
-  if (flow === 'review' && activeReviewItem) return shell(<Review item={activeReviewItem} profile={profile} save={saveReview} saving={saving} back={() => { setReviewTarget(null); setFlow(null); }} />);
+  if (flow === 'plan') return shell(<Plan profile={profile} records={records} save={savePlan} saving={savingPlan} back={() => setFlow(null)} />);
+  if (flow === 'share-confirm' && shareDraft) return shell(<PublicExcuse draft={shareDraft} publish={publishExcuse} sharingPost={sharingPost} decidingShare={decidingShare} error={shareError} />);
+  if (flow === 'review' && activeReviewItem) return shell(<Review item={activeReviewItem} profile={profile} save={saveReview} saving={savingReview} back={() => { setReviewTarget(null); setFlow(null); }} />);
   return (
     <Shell demoMode={demoMode} toggleDemo={toggleDemo} profile={profile} toast={toast} notice={notice} closeNotice={() => setNotice('')}>
       <div className="page">
@@ -1099,6 +1346,7 @@ export default function App() {
             react={react}
             hidePost={hidePost}
             communityReady={effectiveTeam.isValid && !profileInvalid}
+            loadingCommunity={loadingCommunity}
             error={communityError}
             retry={() => loadCommunity()}
           />
@@ -1521,10 +1769,11 @@ function Plan({ profile, records, save, saving, back }) {
   );
 }
 
-function PublicExcuse({ draft, publish, sharing, error }) {
+function PublicExcuse({ draft, publish, sharingPost, decidingShare, error }) {
   const intention = draft.dailyIntentionText || draft.goalText || draft.intention || '今日の作戦';
-  const excuse = draft.predictedExcuse || draft.excuse || '';
+  const excuse = draft.excuseText || draft.predictedExcuse || draft.excuse || '';
   const step = draft.firstStepText || draft.step || '';
+  const busy = sharingPost || decidingShare;
   return (
     <div className="stack">
       <p className="eyebrow">記録しました</p>
@@ -1537,8 +1786,8 @@ function PublicExcuse({ draft, publish, sharing, error }) {
         <p className="muted">参加者に匿名で表示されます。個人が分かる内容が含まれていないか確認してください。</p>
       </Card>
       {error && <p className="field-error pre-line" role="alert">{error}</p>}
-      <button type="button" className="primary" disabled={sharing} onClick={() => publish(true)}>{sharing ? '共有しています...' : '匿名で共有する'}</button>
-      <button type="button" className="secondary" disabled={sharing} onClick={() => publish(false)}>共有しない</button>
+      <button type="button" className="primary" disabled={busy} onClick={() => publish(true)}>{sharingPost ? '共有しています...' : '匿名で共有する'}</button>
+      <button type="button" className="secondary" disabled={busy} onClick={() => publish(false)}>{decidingShare ? '更新しています...' : '共有しない'}</button>
     </div>
   );
 }
@@ -1960,7 +2209,7 @@ function StepList({ records }) {
   );
 }
 
-function Community({ posts, uid, react, hidePost, communityReady, error, retry }) {
+function Community({ posts, uid, react, hidePost, communityReady, loadingCommunity, error, retry }) {
   return (
     <div className="stack">
       <div>
@@ -1970,13 +2219,15 @@ function Community({ posts, uid, react, hidePost, communityReady, error, retry }
       {error ? (
         <Card>
           <p className="field-error pre-line" role="alert">{error}</p>
-          {retry && <button type="button" className="secondary" onClick={retry}>再読み込み</button>}
+          {retry && <button type="button" className="secondary" disabled={loadingCommunity} onClick={retry}>{loadingCommunity ? '読み込んでいます...' : '再読み込み'}</button>}
         </Card>
       ) : !communityReady
         ? <Card><p className="muted pre-line">{MSG_NO_COMMUNITY}</p></Card>
-        : posts.length === 0
-          ? <Card><p className="muted">まだ共有された作戦はありません。</p></Card>
-          : posts.map(p => <Post key={p.id} post={p} uid={uid} react={react} hidePost={hidePost} />)
+        : loadingCommunity && posts.length === 0
+          ? <Card><p className="muted">読み込んでいます...</p></Card>
+          : posts.length === 0
+            ? <Card><p className="muted">まだ共有された作戦はありません。</p></Card>
+            : posts.map(p => <Post key={p.id} post={p} uid={uid} react={react} hidePost={hidePost} />)
       }
     </div>
   );
